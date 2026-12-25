@@ -117,6 +117,53 @@ SRC_RO_GUARD = 14
 # Streaming helpers with retry
 # ---------------------------------------------------------------------------
 
+def _list_hf_parquet_uris(repo_id: str, path_in_repo: str) -> list[str]:
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    files = sorted(
+        x.path
+        for x in api.list_repo_tree(repo_id, path_in_repo=path_in_repo, repo_type="dataset")
+        if x.path.endswith(".parquet")
+    )
+    return [f"hf://datasets/{repo_id}/{p}" for p in files]
+
+
+def _iter_hf_parquet_uris(
+    uris: list[str],
+    text_field: str,
+    max_docs: int,
+    skip_docs: int = 0,
+) -> Iterator[str]:
+    """Stream directly from explicit HF parquet URIs (avoids 27k-file metadata resolution!)."""
+    from datasets import load_dataset
+
+    if not uris:
+        return
+    for attempt in range(5):
+        try:
+            ds = load_dataset("parquet", data_files={"train": uris}, split="train", streaming=True)
+            seen = 0
+            yielded = 0
+            for row in ds:
+                if seen < skip_docs:
+                    seen += 1
+                    continue
+                seen += 1
+                txt = row.get(text_field)
+                if isinstance(txt, str) and txt.strip():
+                    yield txt
+                    yielded += 1
+                    if yielded >= max_docs:
+                        return
+            return
+        except Exception as e:
+            wait = min(60, 5 * (2**attempt))
+            print(f"[WARN] HF parquet stream failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...", flush=True)
+            time.sleep(wait)
+    raise RuntimeError("Failed to stream HF parquet URIs after 5 retries")
+
+
 def _iter_hf_text_stream(
     repo_id: str,
     name: Optional[str],
@@ -578,19 +625,25 @@ def run_build(args: argparse.Namespace) -> None:
         shutil.copy2(REPO_ROOT / "NOTICE", notice_copy)
         uploader.stage_file(notice_copy, "NOTICE")
 
-        # 2. Build English rank table (from FineWeb ODC-By stream or smoke synth)
+        # 2. Resolve explicit Parquet shard lists (Val uses file 0; Train uses files 1+ for physical isolation!)
+        fineweb_en_uris: list[str] = []
+        fineweb_ja_uris: list[str] = []
+        if not args.offline_synth_smoke:
+            fineweb_en_uris = _list_hf_parquet_uris("HuggingFaceFW/fineweb", "sample/10BT")
+            fineweb_ja_uris = _list_hf_parquet_uris("HuggingFaceFW/fineweb-2", "data/jpn_Jpan/train")
+            print(f"[INIT] Resolved Parquet URIs: FineWeb-EN={len(fineweb_en_uris)}, FineWeb2-JA={len(fineweb_ja_uris)}", flush=True)
+
+        # Build English rank table (from FineWeb ODC-By file 0, zero CC-BY-SA wordfreq!)
         if args.offline_synth_smoke:
             print("[EN] Offline synthetic smoke mode enabled (no network streams)", flush=True)
             en_ranks = {w: i + 1 for i, w in enumerate(sorted(clean_en_vocab))}
         else:
-            print(f"[EN] Estimating modern English ranks from FineWeb ({rank_docs:,} docs, ODC-By 1.0)...", flush=True)
-            rank_iter = _iter_hf_text_stream(
-                "HuggingFaceFW/fineweb", "sample-10BT", "train", "text", max_docs=rank_docs, skip_docs=0
-            )
+            print(f"[EN] Estimating modern English ranks from FineWeb file 0 ({rank_docs:,} docs, ODC-By 1.0)...", flush=True)
+            rank_iter = _iter_hf_parquet_uris(fineweb_en_uris[:1], "text", max_docs=rank_docs, skip_docs=0)
             en_ranks = estimate_en_word_ranks(clean_en_vocab, rank_iter)
             print(f"[EN] Ranked {len(en_ranks):,} clean SCOWL words.", flush=True)
 
-        # 3. Build Fixed Val EN first (from dedicated skip offset so train never overlaps)
+        # 3. Build Fixed Val EN from file 0 (physically disjoint from Train files 1+)
         print(f"[EN] Collecting fixed Val EN ({val_en_n:,})...", flush=True)
         val_en_rows: list[dict[str, Any]] = []
         if args.offline_synth_smoke:
@@ -600,9 +653,7 @@ def run_build(args: argparse.Namespace) -> None:
                 ctx = f"test_context_{i % 50}"
                 val_en_rows.append({"left_ctx": normalize_en_left_context(ctx), "word": w, "source": SRC_EN_FINEWEB, "freq_tier": 2, "is_guard": False})
         else:
-            val_en_iter = _iter_hf_text_stream(
-                "HuggingFaceFW/fineweb", "sample-10BT", "train", "text", max_docs=50_000, skip_docs=rank_docs
-            )
+            val_en_iter = _iter_hf_parquet_uris(fineweb_en_uris[:1], "text", max_docs=50_000, skip_docs=rank_docs)
             val_word_counts: Counter[str] = Counter()
             for doc in val_en_iter:
                 for ctx, w in extract_en_pairs_from_text(doc, clean_en_vocab):
@@ -684,9 +735,9 @@ def run_build(args: argparse.Namespace) -> None:
                 (
                     SRC_EN_FINEWEB,
                     en_target,
-                    _iter_hf_text_stream(
-                        "HuggingFaceFW/fineweb", "sample-10BT", "train", "text",
-                        max_docs=20_000_000, skip_docs=rank_docs + 60_000,
+                    _iter_hf_parquet_uris(
+                        fineweb_en_uris[1:], "text",
+                        max_docs=20_000_000, skip_docs=0,
                     ),
                 ),
             ]
@@ -774,11 +825,9 @@ def run_build(args: argparse.Namespace) -> None:
                 if b:
                     yield b
 
-            # 5a. Val RO in dedicated pool so early break cleanly terminates workers
+            # 5a. Val RO in dedicated pool using file 0 ONLY (physically disjoint from Train files 1+!)
             with mp.Pool(processes=args.workers, initializer=_init_ja_worker) as val_pool:
-                val_ro_stream = _iter_hf_text_stream(
-                    "HuggingFaceFW/fineweb-2", "jpn_Jpan", "train", "text", max_docs=10_000, skip_docs=0
-                )
+                val_ro_stream = _iter_hf_parquet_uris(fineweb_ja_uris[:1], "text", max_docs=10_000, skip_docs=0)
                 for slice_list in val_pool.imap_unordered(_ja_chunk_to_kana_slices, _batched(val_ro_stream, 500)):
                     for kana, bkt in slice_list:
                         h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
@@ -802,7 +851,7 @@ def run_build(args: argparse.Namespace) -> None:
                     if len(ro_buf) >= shard_size:
                         _flush_ro_shard()
 
-            # 5b. Train RO streams (llm-jp Apache-2.0 -> FineWeb-2 jpn_Jpan ODC-By 1.0)
+            # 5b. Train RO streams (llm-jp Apache-2.0 -> FineWeb-2 jpn_Jpan files 1+ ODC-By 1.0)
             ro_sources: list[tuple[int, int, Iterator[str]]] = [
                 (
                     SRC_RO_LLMJP,
@@ -817,9 +866,9 @@ def run_build(args: argparse.Namespace) -> None:
                 (
                     SRC_RO_FINEWEB2,
                     ro_target,
-                    _iter_hf_text_stream(
-                        "HuggingFaceFW/fineweb-2", "jpn_Jpan", "train", "text",
-                        max_docs=15_000_000, skip_docs=15_000,
+                    _iter_hf_parquet_uris(
+                        fineweb_ja_uris[1:], "text",
+                        max_docs=15_000_000, skip_docs=0,
                     ),
                 ),
             ]
