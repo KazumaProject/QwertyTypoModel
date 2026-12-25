@@ -91,9 +91,11 @@ def main() -> None:
     assert len(clean_vocab) > 100_000, f"Unexpectedly small SCOWL lexicon: {len(clean_vocab)}"
     overlap_deny = clean_vocab & KNOWN_EN_MISSPELLINGS_DENY
     assert not overlap_deny, f"Misspellings leaked into clean_vocab: {overlap_deny}"
+    short_words = [w for w in clean_vocab if len(w) <= 2]
+    assert len(short_words) <= 55, f"Too many junk <=2-char words in clean_vocab: {len(short_words)}"
     for must_have in ("the", "definitely", "tomorrow", "don't", "can't", "schedule", "sumire", "kotlin"):
         assert must_have in clean_vocab, f"Missing expected clean word: {must_have}"
-    print(f"[4] Clean EN lexicon: {len(clean_vocab):,} words, 0 deny-list hits: PASSED")
+    print(f"[4] Clean EN lexicon: {len(clean_vocab):,} words (<=2ch={len(short_words)}), 0 deny-list hits: PASSED")
 
     # Gold 600 check
     gold_en = build_gold_en_300()
@@ -135,15 +137,17 @@ def main() -> None:
                 assert romaji_to_kana(sp.src) != romaji_to_kana(sp.tgt)
     print("[6] Dynamic noise stress test (20,000 samples, 0 collisions, 100% round-trip): PASSED")
 
-    # Leak guard check
+    # Leak guard check (including empty left_ctx exact match!)
     lg = EvalLeakGuard()
-    lg.register_en_eval_pairs([("i_went_to", "school")])
+    lg.register_en_eval_pairs([("i_went_to", "school"), ("", "tomorrow")])
     lg.register_ro_eval_kana(["あしたのよていをかくにんする"])
     assert lg.is_en_leaked("i_went_to", "school")
+    assert lg.is_en_leaked("", "tomorrow")
+    assert not lg.is_en_leaked("see_you", "tomorrow")
     assert not lg.is_en_leaked("she_went_to", "work")
     assert lg.is_ro_leaked("あしたのよていをかくにんする")
     assert not lg.is_ro_leaked("きょうはいいおてんきですね")
-    print("[7] EvalLeakGuard exact & N-gram check: PASSED")
+    print("[7] EvalLeakGuard exact (incl. empty ctx) & N-gram check: PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 

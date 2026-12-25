@@ -79,7 +79,7 @@ _DASH_TRANSLATION = str.maketrans(
         "—": "-",
     }
 )
-_RE_EN_CTX_DISALLOWED = re.compile(r"[^a-z0-9'\-,]+")
+_RE_EN_CTX_DISALLOWED = re.compile(r"[^a-z0-9'\-]+")
 _RE_SENT_BREAK = re.compile(r"[\n\r.!?;]+")
 _RE_EN_WORD_VALID = re.compile(r"^[a-z]+(?:['-][a-z]+)*$")
 
@@ -101,13 +101,13 @@ def normalize_en_left_context(
     Rules:
       1. NFKC + quote/dash normalize + lowercase.
       2. Drop everything before the last sentence break (newline, `.`, `!`, `?`, `;`).
-      3. Replace characters outside `[a-z0-9'-,]` with spaces; strip leading/trailing punctuation per word.
-      4. Take up to `max_words` trailing words whose `_`-joined length <= `max_chars` (never cut mid-word).
+      3. Replace characters outside `[a-z0-9'-]` with spaces; strip leading/trailing `'`/`-`.
+      4. Drop noisy numeric-heavy tokens (pure digits >= 4 chars or mixed alphanum like `18ct`).
+      5. Take up to `max_words` trailing words whose `_`-joined length <= `max_chars` (never cut mid-word).
     """
     if not raw_before:
         return ""
     s = normalize_ascii_text(raw_before)
-    # Keep only text after the last sentence boundary
     parts = _RE_SENT_BREAK.split(s)
     tail = parts[-1] if parts else ""
     cleaned = _RE_EN_CTX_DISALLOWED.sub(" ", tail).strip()
@@ -118,11 +118,14 @@ def normalize_en_left_context(
     tokens: list[str] = []
     for tok in raw_tokens:
         t = tok.strip("'-")
-        # Allow comma attached at end of a word (e.g., "well,") or strip standalone commas
-        if t == ",":
+        if not t:
             continue
-        if t:
-            tokens.append(t)
+        has_alpha = any("a" <= c <= "z" for c in t)
+        has_digit = any("0" <= c <= "9" for c in t)
+        # Drop mixed alphanum codes (`18ct`, `a1b2`) and long numbers (`3386`, `2026`)
+        if has_digit and (has_alpha or len(t) >= 4):
+            continue
+        tokens.append(t)
     if not tokens:
         return ""
 

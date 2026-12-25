@@ -84,6 +84,10 @@ RE_JA_BOILERPLATE = re.compile(
     r"関連記事一覧|シェアする|ツイートする|ブックマークする)"
 )
 
+RE_JA_DUP_PARTICLE = re.compile(r"(?:にに|のの|をを|はは|がが|でで|へへ|もも)")
+_BAD_RO_END_POS = frozenset({"接頭辞", "連体詞", "接続詞"})
+_BAD_RO_START_SURFACES = frozenset({"場合", "こと", "もの", "ため", "よう", "ところ", "わけ", "はず", "つもり"})
+_BAD_RO_STANDALONE_END_KANA = frozenset({"の", "を", "が", "は", "に", "で", "と", "へ", "や", "も"})
 _KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
 BUNSETSU_HEAD_POS = frozenset({"名詞", "代名詞", "動詞", "形容詞", "形状詞", "副詞", "連体詞", "接続詞", "感動詞", "接頭辞"})
 NON_HEAD_POS2 = frozenset({"非自立可能", "非自立"})
@@ -347,9 +351,13 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
             except Exception:
                 continue
 
-            # Group into bunsetsu with MODERN_JA_READING_OVERRIDES
-            bunsetsu_list: list[str] = []
-            cur: list[str] = []
+            # Group into bunsetsu with MODERN_JA_READING_OVERRIDES and POS boundary metadata
+            # Each bunsetsu stores (yomi, head_pos, head_surf, tail_pos)
+            bunsetsu_list: list[tuple[str, str, str, str]] = []
+            cur_yomi: list[str] = []
+            cur_head_pos = ""
+            cur_head_surf = ""
+            cur_tail_pos = ""
             valid_sent = True
             consec_numerals = 0
             for m in morphemes:
@@ -358,9 +366,9 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                 pos0 = pos[0] if pos else ""
                 pos1 = pos[1] if len(pos) > 1 else ""
                 if pos0 in ("補助記号", "空白"):
-                    if cur:
-                        bunsetsu_list.append("".join(cur))
-                        cur = []
+                    if cur_yomi:
+                        bunsetsu_list.append(("".join(cur_yomi), cur_head_pos, cur_head_surf, cur_tail_pos))
+                        cur_yomi = []
                     consec_numerals = 0
                     continue
                 if pos0 == "記号":
@@ -383,7 +391,6 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                         yomi = surf.translate(_KATA_TO_HIRA)
                     else:
                         yomi = rf.translate(_KATA_TO_HIRA)
-                    # Extra guard against archaic Sudachi readings
                     if surf == "私" and yomi == "わたくし":
                         yomi = "わたし"
                     elif surf == "今日" and yomi == "こんにち":
@@ -395,32 +402,48 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                     valid_sent = False
                     break
 
+                # Attach prefix (`接頭辞`: ご/お/非/未) to the FOLLOWING bunsetsu, never leave dangling at end!
                 is_head = (pos0 in BUNSETSU_HEAD_POS) and (pos1 not in NON_HEAD_POS2)
-                if is_head and cur:
-                    bunsetsu_list.append("".join(cur))
-                    cur = [yomi]
+                if is_head and cur_yomi and cur_tail_pos != "接頭辞":
+                    bunsetsu_list.append(("".join(cur_yomi), cur_head_pos, cur_head_surf, cur_tail_pos))
+                    cur_yomi = [yomi]
+                    cur_head_pos = pos0
+                    cur_head_surf = surf
+                    cur_tail_pos = pos0
                 else:
-                    cur.append(yomi)
+                    if not cur_yomi:
+                        cur_head_pos = pos0
+                        cur_head_surf = surf
+                    cur_yomi.append(yomi)
+                    cur_tail_pos = pos0
 
-            if cur:
-                bunsetsu_list.append("".join(cur))
+            if cur_yomi:
+                bunsetsu_list.append(("".join(cur_yomi), cur_head_pos, cur_head_surf, cur_tail_pos))
             if not valid_sent or not bunsetsu_list:
                 continue
 
             # Emit natural 1..4 bunsetsu slices matching smartphone composing lengths (3..32 kana)
             nb = len(bunsetsu_list)
             for start in range(nb):
+                _, start_pos, start_surf, _ = bunsetsu_list[start]
+                # Never start a composing slice with a particle, auxiliary, or bare formal noun (`ばあいは`, `こと`)
+                if start_pos in ("助詞", "助動詞", "接尾辞") or start_surf in _BAD_RO_START_SURFACES:
+                    continue
                 acc = ""
                 for span in range(1, min(5, nb - start + 1)):
-                    acc += bunsetsu_list[start + span - 1]
+                    seg_yomi, _, _, end_pos = bunsetsu_list[start + span - 1]
+                    acc += seg_yomi
                     kl = len(acc)
                     if kl < 3:
                         continue
-                    if kl > 32:
+                    if kl > 32 or kl * 2 + 4 > MAX_RO_INPUT_LEN:
                         break
-                    # Check romaji length fits MAX_RO_INPUT_LEN
-                    if kl * 2 + 4 > MAX_RO_INPUT_LEN:
-                        break
+                    # Never end on dangling prefix/adnominal/conjunction (`ぶんしょうをご`) or dup-particle typo
+                    if end_pos in _BAD_RO_END_POS or RE_JA_DUP_PARTICLE.search(acc):
+                        continue
+                    # For single-bunsetsu slices (span == 1), disallow dangling trailing particle (`りろんの`, `ぎじゅつが`)
+                    if span == 1 and end_pos == "助詞" and acc[-1] in _BAD_RO_STANDALONE_END_KANA:
+                        continue
                     if kl <= 6:
                         bucket = 0
                     elif kl <= 15:
@@ -748,15 +771,24 @@ def run_build(args: argparse.Namespace) -> None:
             en_ranks = estimate_en_word_ranks(clean_en_vocab, rank_iter)
             print(f"[EN] Ranked {len(en_ranks):,} clean SCOWL words.", flush=True)
 
-        # 3. Build Fixed Val EN from file 0 (physically disjoint from Train files 1+)
+    # 3. Build Fixed Val EN from file 0 (physically disjoint from Train files 1+, 100% deduplicated!)
         print(f"[EN] Collecting fixed Val EN ({val_en_n:,})...", flush=True)
         val_en_rows: list[dict[str, Any]] = []
+        en_seen_hashes: set[bytes] = set()
+
+        def _en_pair_hash(left_ctx: str, word: str) -> bytes:
+            return hashlib.blake2b(f"{left_ctx}\t{word}".encode("utf-8"), digest_size=12).digest()
+
         if args.offline_synth_smoke:
             sample_words = sorted(w for w in clean_en_vocab if len(w) >= 3)[:20_000]
             for i in range(val_en_n):
                 w = sample_words[i % len(sample_words)]
-                ctx = f"test_context_{i % 50}"
-                val_en_rows.append({"left_ctx": normalize_en_left_context(ctx), "word": w, "source": SRC_EN_FINEWEB, "freq_tier": 2, "is_guard": False})
+                ctx = normalize_en_left_context(f"test context {i % 500}")
+                h = _en_pair_hash(ctx, w)
+                if h in en_seen_hashes:
+                    continue
+                en_seen_hashes.add(h)
+                val_en_rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": 2, "is_guard": False})
         else:
             val_en_iter = _iter_hf_parquet_uris(fineweb_en_uris[:1], "text", max_docs=50_000, skip_docs=rank_docs)
             val_word_counts: Counter[str] = Counter()
@@ -764,8 +796,10 @@ def run_build(args: argparse.Namespace) -> None:
                 for ctx, w in extract_en_pairs_from_text(doc, clean_en_vocab):
                     if val_word_counts[w] >= 15:
                         continue
-                    if leak_guard.is_en_leaked(ctx, w):
+                    h = _en_pair_hash(ctx, w)
+                    if h in en_seen_hashes or leak_guard.is_en_leaked(ctx, w):
                         continue
+                    en_seen_hashes.add(h)
                     val_word_counts[w] += 1
                     _, tier, _ = compute_en_word_cap(en_ranks.get(w, 150_000), scale=1.0)
                     val_en_rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": tier, "is_guard": False})
@@ -773,12 +807,13 @@ def run_build(args: argparse.Namespace) -> None:
                         break
                 if len(val_en_rows) >= val_en_n:
                     break
-        leak_guard.register_en_eval_pairs((r["left_ctx"], r["word"]) for r in val_en_rows if r["left_ctx"])
+        # Register ALL val_en pairs (including empty left_ctx!) into LeakGuard
+        leak_guard.register_en_eval_pairs((r["left_ctx"], r["word"]) for r in val_en_rows)
         val_en_path = tmp_dir / "val_en.parquet"
         _write_parquet_zstd(val_en_rows, EN_SCHEMA, val_en_path)
         uploader.stage_file(val_en_path, "eval/val_en.parquet")
 
-        # 4. Build Train EN shards with online Zipf cap(w)
+        # 4. Build Train EN shards with online Zipf cap(w) + 100% deduplication
         print(f"[EN] Building Train EN ({en_target:,} rows, shard={shard_size:,})...", flush=True)
         en_counts: Counter[str] = Counter()
         en_caps = {w: compute_en_word_cap(rk, scale=cap_scale) for w, rk in en_ranks.items()}
@@ -798,34 +833,38 @@ def run_build(args: argparse.Namespace) -> None:
                     p = tmp_dir / f"en_shard_{en_shard_idx:04d}.parquet"
                     _write_parquet_zstd(chunk, EN_SCHEMA, p)
                     uploader.stage_file(p, rel)
-                # Reservoir-like QA sample
                 if len(en_qa_sample) < qa_sample_cap:
                     need = min(len(chunk), qa_sample_cap - len(en_qa_sample))
                     en_qa_sample.extend(rng.sample(chunk, need))
                 en_written += len(chunk)
                 en_shard_idx += 1
-                print(f"[EN] Progress: {en_written:,}/{en_target:,} (unique={len(en_counts):,})", flush=True)
+                print(f"[EN] Progress: {en_written:,}/{en_target:,} (unique_pairs={len(en_seen_hashes):,}, unique_words={len(en_counts):,})", flush=True)
 
-        # 4a. Guard + Minimal Pairs
+        # 4a. Guard + Minimal Pairs (strictly deduplicated!)
         en_guard_target = max(200, int(en_target * 0.04))
         for row in generate_en_guard_rows(guard_words, clean_en_vocab, en_guard_target, rng):
-            if not leak_guard.is_en_leaked(row["left_ctx"], row["word"]):
-                en_buf.append(row)
-                en_counts[row["word"]] += 1
-                if len(en_buf) >= shard_size:
-                    _flush_en_shard()
+            h = _en_pair_hash(row["left_ctx"], row["word"])
+            if h in en_seen_hashes or leak_guard.is_en_leaked(row["left_ctx"], row["word"]):
+                continue
+            en_seen_hashes.add(h)
+            en_buf.append(row)
+            en_counts[row["word"]] += 1
+            if len(en_buf) >= shard_size:
+                _flush_en_shard()
 
         # 4b. Stream Permissive EN sources (OpenAssistant Apache-2.0 -> FineWeb ODC-By 1.0)
         if args.offline_synth_smoke:
             vocab_list = sorted(clean_en_vocab)
             while en_written + len(en_buf) < en_target:
                 w = rng.choice(vocab_list)
-                ctx = normalize_en_left_context(f"i want to {rng.choice(vocab_list[:500])}")
-                if leak_guard.is_en_leaked(ctx, w):
+                ctx = normalize_en_left_context(f"i want to {rng.choice(vocab_list[:2000])}")
+                h = _en_pair_hash(ctx, w)
+                if h in en_seen_hashes or leak_guard.is_en_leaked(ctx, w):
                     continue
                 cap, tier, p_keep = en_caps.get(w, (30, 6, 1.0))
                 if en_counts[w] >= cap or (p_keep < 1.0 and rng.random() > p_keep):
                     continue
+                en_seen_hashes.add(h)
                 en_counts[w] += 1
                 en_buf.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": tier, "is_guard": False})
                 if len(en_buf) >= shard_size:
@@ -855,8 +894,10 @@ def run_build(args: argparse.Namespace) -> None:
                         cap, tier, p_keep = en_caps.get(w, (30, 6, 1.0))
                         if en_counts[w] >= cap or (p_keep < 1.0 and rng.random() > p_keep):
                             continue
-                        if leak_guard.is_en_leaked(ctx, w):
+                        h = _en_pair_hash(ctx, w)
+                        if h in en_seen_hashes or leak_guard.is_en_leaked(ctx, w):
                             continue
+                        en_seen_hashes.add(h)
                         en_counts[w] += 1
                         en_buf.append({"left_ctx": ctx, "word": w, "source": src_id, "freq_tier": tier, "is_guard": False})
                         src_added += 1
@@ -941,24 +982,27 @@ def run_build(args: argparse.Namespace) -> None:
             _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
             uploader.stage_file(val_ro_path, "eval/val_ro.parquet")
 
-            # Add guard rows after Val is registered
+            # Add guard rows after Val is registered (strictly deduplicated through ro_seen_hashes!)
             for row in ro_guard_rows:
-                if not leak_guard.is_ro_leaked(row["kana"]):
-                    ro_buf.append(row)
-                    if len(ro_buf) >= shard_size:
-                        _flush_ro_shard()
+                h = hashlib.blake2b(row["kana"].encode("utf-8"), digest_size=12).digest()
+                if h in ro_seen_hashes or leak_guard.is_ro_leaked(row["kana"]):
+                    continue
+                ro_seen_hashes.add(h)
+                ro_buf.append(row)
+                if len(ro_buf) >= shard_size:
+                    _flush_ro_shard()
 
-            # 5b. Train RO streams (llm-jp Apache-2.0 -> FineWeb-2 jpn_Jpan files 1+ ODC-By 1.0)
+            # 5b. Train RO streams (llm-jp Apache-2.0/MIT higher share -> FineWeb-2 jpn_Jpan files 1+ ODC-By 1.0)
             ro_sources: list[tuple[int, int, Iterator[str]]] = [
                 (
                     SRC_RO_LLMJP,
-                    int(ro_target * 0.08),
-                    _iter_hf_text_stream("llm-jp/oasst2-33k-ja", None, "train", "conversations", max_docs=80_000),
+                    int(ro_target * 0.12),
+                    _iter_hf_text_stream("llm-jp/oasst2-33k-ja", None, "train", "conversations", max_docs=100_000),
                 ),
                 (
                     SRC_RO_LLMJP,
-                    int(ro_target * 0.14),
-                    _iter_hf_text_stream("llm-jp/magpie-sft-v1.0", None, "train", "conversations", max_docs=250_000),
+                    int(ro_target * 0.28),
+                    _iter_hf_text_stream("llm-jp/magpie-sft-v1.0", None, "train", "conversations", max_docs=400_000),
                 ),
                 (
                     SRC_RO_FINEWEB2,

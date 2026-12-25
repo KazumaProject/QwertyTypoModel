@@ -16,6 +16,7 @@ import random
 from dataclasses import dataclass
 from typing import Optional
 
+from .resources import UNAMBIGUOUS_CONTRACTION_DROPS
 from .romaji import kana_to_romaji, romaji_to_kana, sample_romaji_profile
 from .vocab import (
     EDIT_TARGET_SET,
@@ -203,24 +204,33 @@ def _inject_single_omission(
     is_romaji: bool,
     allow_trailing: bool = False,
 ) -> Optional[str]:
-    """Inject realistic omission: leading, double-letter collapse, Romaji vowel drop, or internal drop."""
+    """Inject realistic omission: leading, internal double-letter collapse, Romaji vowel drop, or internal drop.
+
+    Strictly forbids trailing-position drops when `allow_trailing=False` (including trailing `nn -> n`
+    or trailing double vowel `ii -> i`, which collide with mid-typing Clean Prefixes!).
+    """
     n = len(s)
-    if n < 3:
+    # Never drop a 3-char English word down to an ultra-ambiguous 2-char token (`hw`, `hs`, `nw`, `bt`)
+    if (not is_romaji and n <= 3) or n < 3:
         return None
 
-    # 1) Double-letter collapse (e.g. tomorrow -> tomorow, gakkou -> gakou, konnnichiwa -> konnichiwa)
-    doubles = [i for i in range(n - 1) if s[i] == s[i + 1]]
+    # 1) Double-letter collapse (respects allow_trailing so trailing `nn`/`ii` is NEVER dropped when False!)
+    max_dbl = n - 1 if allow_trailing else n - 2
+    doubles = [i for i in range(max_dbl) if s[i] == s[i + 1]]
     if doubles and rng.random() < 0.35:
         pos = rng.choice(doubles)
         return s[:pos] + s[pos + 1 :]
 
     # 2) Leading omission (<BOS> + $APPEND_* training signal)
-    if n >= 4 and rng.random() < 0.16:
-        return s[1:]
+    # For Romaji, avoid dropping polite prefix `o` (e.g. `otameshikudasai -> tameshikudasai` which is valid!)
+    if n >= 5 and rng.random() < 0.16:
+        if not (is_romaji and s[0] == "o"):
+            return s[1:]
 
     # 3) Romaji vowel drop (very common QWERTY romaji slip: arigatou -> arigtou)
     if is_romaji and rng.random() < 0.40:
-        vowel_idxs = [i for i in range(1, n - (0 if allow_trailing else 1)) if s[i] in _VOWELS]
+        hi_v = n if allow_trailing else n - 1
+        vowel_idxs = [i for i in range(1, hi_v) if s[i] in _VOWELS]
         if vowel_idxs:
             pos = rng.choice(vowel_idxs)
             return s[:pos] + s[pos + 1 :]
@@ -319,14 +329,26 @@ def generate_en_sample(
     if r < 0.22:
         return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
     if r < 0.31:
-        # Clean Prefix (mid-typing protection): take a strict prefix of length 2..len-1
-        if len(word) >= 4:
-            cut = rng.randint(2, len(word) - 1)
+        # Clean Prefix (mid-typing protection): strictly len >= 3 so 2-char prefixes (`fo`, `fi`, `ta`)
+        # never collide with 2-char transpositions (`of -> fo`, `if -> fi`, `at -> ta`)!
+        if len(word) >= 5:
+            cut = rng.randint(3, len(word) - 1)
             pref = word[:cut]
             return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", eff_ctx, "en")]
         return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
 
-    # Noisy categories (remaining 69%)
+    # For 2-char words (`if`, `of`, `in`, `at`, `as`, `or`, `to`), ONLY allow cross-hand transposition
+    # when the result is non-word and non-ambiguous; never sub/insert/omit tiny 2-char words into chaos.
+    if len(word) <= 2:
+        if len(word) == 2 and word in ("if", "of", "in", "at", "as", "or", "to", "is", "it"):
+            swapped = word[1] + word[0]
+            if swapped not in high_freq_en_words and swapped not in ("on", "no", "so", "do", "go", "ti", "si"):
+                tags = compute_qwerty_edit_tags(swapped, word)
+                if tags is not None:
+                    return [NoisySample(swapped, word, tags, "swap", eff_ctx, "en")]
+        return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+
+    # Noisy categories (remaining 69%) for len(word) >= 3
     allow_trailing_omit = len(word) >= 6 and word[:-1] not in en_prefix_set
     for _ in range(max_retries):
         nr = rng.random()
@@ -355,17 +377,21 @@ def generate_en_sample(
                 noisy = _inject_single_substitution(word, rng)
                 cat_hint = "sub_2d"
 
-        if not noisy or noisy == word or len(noisy) < 2:
+        if not noisy or noisy == word or len(noisy) < 3:
             continue
-        # Rule B (Real-word collision guard):
-        # Reject noisy strings that collide with another high-freq valid English word when
-        # left_ctx is empty OR too short (single word) to disambiguate (blocks `had -> has`, `be -> bee`),
-        # except unambiguous contraction apostrophe drops (`dont -> don't`).
-        is_contraction_drop = "'" in word and word.replace("'", "") == noisy
+        # Rule B (Strict Real-word collision guard):
+        # Reject noisy strings colliding with ANY valid English word in `high_freq_en_words` when
+        # left_ctx is empty or single-word, EXCEPT unambiguous non-word contraction drops (`dont -> don't`).
+        # Crucially blocks `('', 'its') -> it's`, `('', 'were') -> we're`, `('', 'had') -> has`, etc.
+        is_unambiguous_contraction = (
+            "'" in word
+            and word.replace("'", "") == noisy
+            and noisy in UNAMBIGUOUS_CONTRACTION_DROPS
+        )
         weak_ctx = (not eff_ctx) or ("_" not in eff_ctx)
-        if weak_ctx and noisy in high_freq_en_words and not is_contraction_drop:
+        if weak_ctx and noisy in high_freq_en_words and not is_unambiguous_contraction:
             continue
-        # Guard against creating a noisy string that equals a common mid-typing prefix of many words when trailing omit
+        # Guard against creating a noisy string that equals a common mid-typing prefix of many words
         if len(noisy) < len(word) and word.startswith(noisy) and noisy in en_prefix_set:
             continue
 
@@ -455,14 +481,17 @@ def generate_ro_sample(
         # Rule B (Short standalone real-word collision & trailing particle swap guard):
         if len(kana) <= 4 and noisy_kana in high_freq_kana_words:
             continue
-        # Never train ambiguous trailing particle-only swaps (e.g. `terebiha -> terebiga`, `...wo -> ...no`)
+        # Never train ambiguous trailing particle-only swaps (incl. `の`: `mayone-zuno -> mayone-zuni`, `terebiha -> terebiga`)
         if (
             len(noisy_kana) == len(kana)
             and len(kana) >= 2
             and noisy_kana[:-1] == kana[:-1]
-            and noisy_kana[-1] in "はがをにでともへ"
-            and kana[-1] in "はがをにでともへ"
+            and noisy_kana[-1] in "はがをにでともへの"
+            and kana[-1] in "はがをにでともへの"
         ):
+            continue
+        # Never train trailing `...n -> ...nn` (conflicts with unfinished `n` prefix!)
+        if clean_ro.endswith("nn") and noisy == clean_ro[:-1]:
             continue
 
         passes = decompose_to_passes(noisy, clean_ro, max_passes=2)

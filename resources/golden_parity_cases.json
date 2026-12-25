@@ -4,18 +4,18 @@
     {"raw": "I went to ", "expected": "i_went_to"},
     {"raw": "Hello. I went to ", "expected": "i_went_to"},
     {"raw": "Wait!\nDid you see ", "expected": "did_you_see"},
-    {"raw": "That’s awesome, ", "expected": "that's_awesome,"},
+    {"raw": "That’s awesome, ", "expected": "that's_awesome"},
     {"raw": "supercalifragilisticexpialidocious ", "expected": ""},
     {"raw": "a b c d e ", "expected": "c_d_e"},
     {"raw": "", "expected": ""},
     {"raw": "   ", "expected": ""},
-    {"raw": "Question? Yes, it is ", "expected": "yes,_it_is"},
+    {"raw": "Question? Yes, it is ", "expected": "yes_it_is"},
     {"raw": "foo; bar baz ", "expected": "bar_baz"},
     {"raw": "can't wait for ", "expected": "can't_wait_for"},
     {"raw": "check-in desk ", "expected": "check-in_desk"},
     {"raw": "100% sure about ", "expected": "100_sure_about"},
-    {"raw": "Hi! I'm ", "expected": "i'm"},
-    {"raw": "Line1\r\nPlease send ", "expected": "please_send"}
+    {"raw": "3386 wyman ", "expected": "wyman"},
+    {"raw": "18ct rose gold ", "expected": "rose_gold"}
   ],
   "romaji_to_kana_cases": [
     {"romaji": "arigatou", "kana": "ありがとう"},

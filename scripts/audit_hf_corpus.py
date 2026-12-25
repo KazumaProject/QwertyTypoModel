@@ -56,7 +56,28 @@ def main() -> None:
             ro_rows.extend(tbl.to_pylist()[:50_000])
             Path(lp).unlink(missing_ok=True)
 
-        report = run_qa_audit_on_records(en_rows=en_rows, ro_rows=ro_rows, noise_sample_n=20_000, seed=123)
+        val_en_rows = []
+        val_en_file = f"{prefix}/eval/val_en.parquet"
+        if val_en_file in files:
+            lp = hf_hub_download(repo_id=args.hf_repo, repo_type="dataset", filename=val_en_file, local_dir=tmp_dir)
+            val_en_rows = pq.read_table(lp).to_pylist()
+            Path(lp).unlink(missing_ok=True)
+
+        val_ro_rows = []
+        val_ro_file = f"{prefix}/eval/val_ro.parquet"
+        if val_ro_file in files:
+            lp = hf_hub_download(repo_id=args.hf_repo, repo_type="dataset", filename=val_ro_file, local_dir=tmp_dir)
+            val_ro_rows = pq.read_table(lp).to_pylist()
+            Path(lp).unlink(missing_ok=True)
+
+        report = run_qa_audit_on_records(
+            en_rows=en_rows,
+            ro_rows=ro_rows,
+            val_en_rows=val_en_rows or None,
+            val_ro_rows=val_ro_rows or None,
+            noise_sample_n=20_000,
+            seed=123,
+        )
         print(json.dumps({k: v for k, v in report.items() if k != "inspection_samples"}, ensure_ascii=False, indent=2))
 
         n = args.print_samples

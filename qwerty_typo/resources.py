@@ -176,6 +176,8 @@ MODERN_JA_READING_OVERRIDES: dict[str, str] = {
     "サラダ": "さらだ", "パスタ": "ぱすた", "ピザ": "ぴざ", "ハンバーガー": "はんばーがー",
     "サンドイッチ": "さんどいっち", "チョコレート": "ちょこれーと", "アイスクリーム": "あいすくりーむ",
     "描き下ろし": "かきおろし", "描きおろし": "かきおろし", "書き下ろし": "かきおろし",
+    "描き": "かき", "描く": "かく", "描い": "かい", "描け": "かけ",
+    "他": "ほか", "他の": "ほかの", "他に": "ほかに", "他は": "ほかは",
     "ケーキ": "けーき", "ジュース": "じゅーす", "ビール": "びーる", "ワイン": "わいん",
 }
 
@@ -221,6 +223,32 @@ JA_GUARD_TEMPLATES: tuple[str, ...] = (
 )
 
 
+# Strict whitelist for 1-2 character English targets (eliminates ~380 junk 2-letter SCOWL
+# abbreviations like `fi`, `fo`, `ni`, `mo`, `ta`, `ro`, `di`, `sa`, `tr`, `te`, `st`, `de`
+# that caused 90%+ of Clean-vs-Noisy ambiguity!).
+VALID_EN_SHORT_WORDS: frozenset[str] = frozenset(
+    {
+        "a", "i",
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi",
+        "if", "in", "is", "it", "me", "my", "no", "of", "oh", "ok",
+        "on", "or", "so", "to", "up", "us", "we",
+        "ad", "ai", "ax", "cd", "dj", "dr", "ex", "id", "mr", "ms",
+        "np", "os", "pc", "pm", "tv", "ty", "ui", "uk", "ux", "vs",
+    }
+)
+
+# Unambiguous apostrophe-dropped contractions that are NOT valid standard English words
+# (excludes real words like `its`, `were`, `well`, `hell`, `shell`, `ill`, `id`, `wed`, `shed`, `lets`!)
+UNAMBIGUOUS_CONTRACTION_DROPS: frozenset[str] = frozenset(
+    {
+        "dont", "didnt", "doesnt", "isnt", "arent", "wasnt", "werent",
+        "hasnt", "havent", "hadnt", "wouldnt", "couldnt", "shouldnt",
+        "youre", "theyre", "youve", "weve", "theyve", "youll", "theyll",
+        "youd", "theyd", "whats", "thats", "heres", "theres", "whos",
+        "im", "ive", "cant", "wont",
+    }
+)
+
 # IME auto-correction safety list: never auto-correct typos into vulgar/offensive words
 KNOWN_EN_PROFANITY_DENY: frozenset[str] = frozenset(
     {
@@ -251,16 +279,25 @@ def load_en_clean_lexicon(resources_dir: Path = RESOURCES_DIR) -> tuple[frozense
     with gzip.open(scowl_path, "rt", encoding="utf-8") as f:
         for ln in f:
             w = ln.strip().lower()
-            if w and w not in blocked:
-                words.add(w)
+            if not w or w in blocked:
+                continue
+            if len(w) <= 2 and w not in VALID_EN_SHORT_WORDS:
+                continue
+            words.add(w)
 
     manual = json.loads(manual_path.read_text(encoding="utf-8"))
     contractions: dict[str, str] = manual.get("contractions", {})
     for w in manual.get("extra_words", []):
         wl = w.lower()
-        if wl and wl not in blocked:
-            words.add(wl)
-    guard_words = frozenset(w.lower() for w in manual.get("guard_words", []) if w)
+        if not wl or wl in blocked:
+            continue
+        if len(wl) <= 2 and wl not in VALID_EN_SHORT_WORDS:
+            continue
+        words.add(wl)
+    guard_words = frozenset(
+        w.lower() for w in manual.get("guard_words", [])
+        if w and (len(w) > 2 or w.lower() in VALID_EN_SHORT_WORDS)
+    )
     return frozenset(words), contractions, guard_words
 
 

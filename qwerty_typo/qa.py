@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -131,9 +131,9 @@ def run_qa_audit_on_records(
     }
 
     # --- Gate 4: Dynamic Noise & Round-Trip / Collision Audit ---
-    high_freq_en = frozenset(w for w, _ in en_word_counts.most_common(30_000))
+    high_freq_en = clean_en_vocab
     en_prefix_set = frozenset(
-        w[:k] for w in high_freq_en for k in range(2, min(len(w), 8))
+        w[:k] for w, _ in en_word_counts.most_common(30_000) for k in range(3, min(len(w), 8))
     )
     high_freq_kana = frozenset(r["kana"] for r in ro_rows[:20_000] if len(r["kana"]) <= 4)
 
@@ -220,7 +220,7 @@ def run_qa_audit_on_records(
         "failed": parity_fail,
     }
 
-    # --- Gate 6: Zero-Leak Check against Gold 600 (+ optional Val) ---
+    # --- Gate 6: Zero-Leak & Zero-Duplicate Check (including empty left_ctx!) ---
     guard = EvalLeakGuard()
     gold_en = build_gold_en_300()
     gold_ro = build_gold_ro_300()
@@ -230,19 +230,118 @@ def run_qa_audit_on_records(
         guard.register_en_eval_pairs(
             (r.get("left_ctx", ""), r.get("word") or r["tgt"])
             for r in val_en_rows
-            if r.get("left_ctx")
         )
     if val_ro_rows:
         guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows if "kana" in r)
 
+    en_pair_set = {(r.get("left_ctx", ""), r["word"]) for r in en_rows}
+    ro_kana_set = {r["kana"] for r in ro_rows}
+    en_dups = len(en_rows) - len(en_pair_set)
+    ro_dups = len(ro_rows) - len(ro_kana_set)
+    val_en_dups = (
+        len(val_en_rows) - len({(r.get("left_ctx", ""), r.get("word") or r["tgt"]) for r in val_en_rows})
+        if val_en_rows
+        else 0
+    )
+    val_ro_dups = len(val_ro_rows) - len({r["kana"] for r in val_ro_rows}) if val_ro_rows else 0
+
     en_leaks = sum(1 for r in en_rows if guard.is_en_leaked(r.get("left_ctx", ""), r["word"]))
     ro_leaks = sum(1 for r in ro_rows if guard.is_ro_leaked(r["kana"]))
-    gate6_pass = (en_leaks == 0 and ro_leaks == 0)
-    report["gates"]["gate6_zero_leak"] = {
+    gate6_pass = (
+        en_leaks == 0
+        and ro_leaks == 0
+        and en_dups == 0
+        and ro_dups == 0
+        and val_en_dups == 0
+        and val_ro_dups == 0
+    )
+    report["gates"]["gate6_zero_leak_and_dedup"] = {
         "passed": gate6_pass,
         "en_leaks": en_leaks,
         "ro_leaks": ro_leaks,
+        "en_duplicates": en_dups,
+        "ro_duplicates": ro_dups,
+        "val_en_duplicates": val_en_dups,
+        "val_ro_duplicates": val_ro_dups,
         "guard_summary": guard.summary.to_dict(),
+    }
+
+    # --- Gate 7: Quantitative Conflict & Clean-vs-Noisy Ambiguity Audit ---
+    # Expand multi-draw trajectories to expose real input conflicts and identity ambiguity.
+    en_groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    en_pool = en_rows[: min(10_000, len(en_rows))]
+    en_draws = max(1, min(8, 60_000 // max(1, len(en_pool))))
+    for _ in range(en_draws):
+        for r in en_pool:
+            for sp in generate_en_sample(
+                word=r["word"],
+                left_ctx=r.get("left_ctx", ""),
+                rng=rng,
+                high_freq_en_words=clean_en_vocab,
+                en_prefix_set=en_prefix_set,
+                is_guard=bool(r.get("is_guard", False)),
+            ):
+                en_groups[(sp.left_ctx, sp.src)][sp.tgt] += 1
+
+    en_total_grp = len(en_groups)
+    en_conflict_grp = sum(1 for cnt in en_groups.values() if len(cnt) > 1)
+    en_ambig_grp = sum(
+        1 for (_, src), cnt in en_groups.items()
+        if len(cnt) > 1 and src in cnt and any(t != src for t in cnt)
+    )
+    en_max_tgts = max((len(cnt) for cnt in en_groups.values()), default=0)
+    en_conflict_rate = en_conflict_grp / max(1, en_total_grp)
+    en_ambig_rate = en_ambig_grp / max(1, en_total_grp)
+
+    ro_groups: dict[str, Counter[str]] = defaultdict(Counter)
+    ro_pool = ro_rows[: min(10_000, len(ro_rows))]
+    ro_draws = max(1, min(8, 60_000 // max(1, len(ro_pool))))
+    for _ in range(ro_draws):
+        for r in ro_pool:
+            for sp in generate_ro_sample(
+                kana=r["kana"],
+                rng=rng,
+                high_freq_kana_words=high_freq_kana,
+                is_guard=bool(r.get("is_guard", False)),
+            ):
+                ro_groups[sp.src][sp.tgt] += 1
+
+    ro_total_grp = len(ro_groups)
+    ro_ambig_grp = sum(
+        1 for src, cnt in ro_groups.items()
+        if len(cnt) > 1 and src in cnt and any(t != src for t in cnt)
+    )
+    # Count true semantic kana conflicts (distinct target kana, excluding Hepburn/Kunrei spelling equivalents)
+    ro_true_conflict_grp = sum(
+        1 for cnt in ro_groups.values()
+        if len({romaji_to_kana(t) for t in cnt}) > 1
+    )
+    ro_ambig_rate = ro_ambig_grp / max(1, ro_total_grp)
+    ro_true_conflict_rate = ro_true_conflict_grp / max(1, ro_total_grp)
+
+    short_en_count = sum(1 for w in clean_en_vocab if len(w) <= 2)
+    gate7_pass = (
+        short_en_count <= 55
+        and en_ambig_rate <= 0.0008
+        and en_conflict_rate <= 0.0035
+        and en_max_tgts <= 6
+        and ro_ambig_rate <= 0.0005
+        and ro_true_conflict_rate <= 0.0010
+    )
+    report["gates"]["gate7_conflict_ambiguity"] = {
+        "passed": gate7_pass,
+        "scowl_short_words_le2": short_en_count,
+        "en_unique_inputs": en_total_grp,
+        "en_conflict_groups": en_conflict_grp,
+        "en_conflict_rate": round(en_conflict_rate, 6),
+        "en_clean_vs_noisy_ambiguous": en_ambig_grp,
+        "en_ambig_rate": round(en_ambig_rate, 6),
+        "en_max_targets_per_input": en_max_tgts,
+        "ro_unique_inputs": ro_total_grp,
+        "ro_true_kana_conflict_groups": ro_true_conflict_grp,
+        "ro_true_kana_conflict_rate": round(ro_true_conflict_rate, 6),
+        "ro_clean_vs_noisy_ambiguous": ro_ambig_grp,
+        "ro_ambig_rate": round(ro_ambig_rate, 6),
     }
 
     # --- Gate 1: Inspection Samples ---

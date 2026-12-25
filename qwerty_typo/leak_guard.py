@@ -55,6 +55,7 @@ class EvalLeakGuard:
         self.en_ngram_n = en_ngram_n
         self.ja_ngram_n = ja_ngram_n
         self._en_exact: set[bytes] = set()
+        self._en_empty_ctx_exact: set[bytes] = set()
         self._en_ngrams: set[bytes] = set()
         self._ro_exact: set[bytes] = set()
         self._ro_ngrams: set[bytes] = set()
@@ -73,15 +74,20 @@ class EvalLeakGuard:
         return added
 
     def register_en_eval_pairs(self, pairs: Iterable[tuple[str, str]]) -> int:
-        """Register `(left_ctx_with_underscores, word)` eval pairs."""
+        """Register `(left_ctx_with_underscores, word)` eval pairs (including empty left_ctx!)."""
         added = 0
         for left_ctx, word in pairs:
-            ctx_sp = left_ctx.replace("_", " ").strip()
-            full = f"{ctx_sp} {word}".strip().lower()
-            if ctx_sp:
+            ctx_sp = left_ctx.replace("_", " ").strip().lower()
+            w = word.strip().lower()
+            if not w:
+                continue
+            if not ctx_sp:
+                self._en_empty_ctx_exact.add(_sha16(w))
+            else:
+                full = f"{ctx_sp} {w}"
                 self._en_exact.add(_sha16(full))
-            for ng in _en_ngrams(full, self.en_ngram_n):
-                self._en_ngrams.add(_sha16(ng))
+                for ng in _en_ngrams(full, self.en_ngram_n):
+                    self._en_ngrams.add(_sha16(ng))
             added += 1
         return added
 
@@ -99,10 +105,14 @@ class EvalLeakGuard:
 
     def is_en_leaked(self, left_ctx: str, word: str) -> bool:
         self.summary.checked_en += 1
-        ctx_sp = left_ctx.replace("_", " ").strip()
+        ctx_sp = left_ctx.replace("_", " ").strip().lower()
+        w = word.strip().lower()
         if not ctx_sp:
+            if _sha16(w) in self._en_empty_ctx_exact:
+                self.summary.blocked_en_exact += 1
+                return True
             return False
-        full = f"{ctx_sp} {word}".strip().lower()
+        full = f"{ctx_sp} {w}"
         if _sha16(full) in self._en_exact:
             self.summary.blocked_en_exact += 1
             return True
