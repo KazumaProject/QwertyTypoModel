@@ -51,11 +51,13 @@ KNOWN_EN_MISSPELLINGS_DENY: frozenset[str] = frozenset(
         "tyrany", "underate", "unecessary", "untill", "upmost", "usally",
         "usefull", "vacume", "vegtable", "vehical", "vengence", "visable",
         "wether", "whereever", "whitch", "writeing", "writting",
-        # Unambiguous apostrophe-dropped contractions (should correct to `don't`, etc.)
+        # Unambiguous apostrophe-dropped contractions (should correct to `don't`, `can't`, `won't`, `i've`, etc.)
+        # Strictly excluded from `clean_en_vocab` so `UNAMBIGUOUS_CONTRACTION_DROPS & clean_en_vocab == set()`!
         "dont", "didnt", "doesnt", "isnt", "arent", "wasnt", "werent",
         "hasnt", "havent", "hadnt", "wouldnt", "couldnt", "shouldnt",
         "youre", "theyre", "youve", "weve", "theyve", "youll", "theyll",
         "youd", "theyd", "whats", "thats", "heres", "theres", "whos",
+        "im", "ive", "cant", "wont",
     }
 )
 # Keep valid English words that accidentally appeared above (`principle`, `shining`, `trafficking`, `caribbean`)

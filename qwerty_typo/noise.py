@@ -179,27 +179,14 @@ def is_en_real_word_overcorrection(
     word: str,
     valid_en_words: frozenset[str],
 ) -> bool:
-    """Return True if `(eff_ctx, noisy) -> word` would over-correct ANY valid real English word.
+    """Return True if `(eff_ctx, noisy) -> word` would over-correct ANY word in `valid_en_words`.
 
-    STRICT ZERO-EXCEPTION REAL-WORD PROTECTION:
-    On a left-context-only real-time keyboard, even 2+ words of left context cannot disambiguate
-    paired natural inputs (`it is quiet` vs `it is quite [good]`, `i like cars` vs `i like cats`,
-    `i think their` vs `i think they're`). Therefore ANY `noisy in valid_en_words` (with `noisy != word`)
-    is unconditionally forbidden as a synthetic typo target!
-    Only non-word typos (including unambiguous non-word contractions like `dont -> don't`, none of
-    which are in `valid_en_words`) may be generated; left context is used to disambiguate non-word
-    typos (`fom -> from/form`, `thn -> than/then`) and preserve natural words (`$KEEP`).
+    PURE ZERO-EXCEPTION REAL-WORD PROTECTION:
+    Because `UNAMBIGUOUS_CONTRACTION_DROPS` (`dont`, `cant`, `wont`, `ive`, `im`, ...) is strictly
+    disjoint from `valid_en_words`, ANY `noisy in valid_en_words` (with `noisy != word`) is
+    unconditionally forbidden with ZERO exceptions!
     """
-    if noisy == word:
-        return False
-    is_unambiguous_contraction = (
-        "'" in word
-        and word.replace("'", "") == noisy
-        and noisy in UNAMBIGUOUS_CONTRACTION_DROPS
-    )
-    if is_unambiguous_contraction:
-        return False
-    return noisy in valid_en_words
+    return noisy != word and noisy in valid_en_words
 
 
 def is_ro_real_word_overcorrection(

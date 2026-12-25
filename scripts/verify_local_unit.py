@@ -41,6 +41,7 @@ from qwerty_typo.noise import (
 from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_records
 from qwerty_typo.resources import (
     KNOWN_EN_MISSPELLINGS_DENY,
+    UNAMBIGUOUS_CONTRACTION_DROPS,
     compute_en_word_cap,
     load_en_clean_lexicon,
     load_ja_common_words,
@@ -113,6 +114,8 @@ def main() -> None:
     assert all(is_valid_en_word(w) for w in clean_vocab), "Invalid word leaked into clean_vocab!"
     overlap_deny = clean_vocab & KNOWN_EN_MISSPELLINGS_DENY
     assert not overlap_deny, f"Misspellings leaked into clean_vocab: {overlap_deny}"
+    overlap_contr = clean_vocab & UNAMBIGUOUS_CONTRACTION_DROPS
+    assert not overlap_contr, f"Contraction drops leaked into clean_vocab: {overlap_contr}"
     short_words = [w for w in clean_vocab if len(w) <= 2]
     assert len(short_words) <= 55, f"Too many junk <=2-char words in clean_vocab: {len(short_words)}"
     for must_have in ("the", "definitely", "tomorrow", "don't", "can't", "schedule", "sumire", "kotlin"):
@@ -269,6 +272,9 @@ def main() -> None:
             f"EN real-word over-correction MUST be unconditionally blocked: ({ctx!r}, {src!r}->{tgt!r})"
         )
     assert not is_en_real_word_overcorrection("i", "dont", "don't", clean_vocab), "Non-word contraction dont->don't allowed!"
+    assert not is_en_real_word_overcorrection("i", "cant", "can't", clean_vocab), "Non-word contraction cant->can't allowed!"
+    assert not is_en_real_word_overcorrection("i", "wont", "won't", clean_vocab), "Non-word contraction wont->won't allowed!"
+    assert not is_en_real_word_overcorrection("i", "ive", "i've", clean_vocab), "Non-word contraction ive->i've allowed!"
     assert not is_en_real_word_overcorrection("he_came", "fom", "from", clean_vocab), "Non-word typo fom->from allowed!"
     # Verify ALL noisy Gold EN 300 cases are strictly non-words (0 real-word auto-rewrite targets!)
     for g in gold_en:

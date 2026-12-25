@@ -34,7 +34,12 @@ from .noise import (
     is_en_real_word_overcorrection,
     is_ro_real_word_overcorrection,
 )
-from .resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon, load_ja_common_words
+from .resources import (
+    KNOWN_EN_MISSPELLINGS_DENY,
+    UNAMBIGUOUS_CONTRACTION_DROPS,
+    load_en_clean_lexicon,
+    load_ja_common_words,
+)
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
     CHAR_TO_ID,
@@ -408,9 +413,11 @@ def run_qa_audit_on_iterables(
                 sample_noisy_ro.append({"kana": row["kana"], "src": sp.src, "tgt": sp.tgt, "cat": sp.category})
 
     # Check Gold EN benchmark itself contains 0 real-word auto-rewrite targets
+    # AND contraction drops are 100% disjoint from `clean_en_vocab` (no `cant`/`wont`/`ive` clash!)
     gold_en_real_word_rewrites = sum(
         1 for g in gold_en if g["src"] != g["tgt"] and g["src"] in clean_en_vocab
     )
+    contraction_vocab_overlap = len(UNAMBIGUOUS_CONTRACTION_DROPS & clean_en_vocab)
     gate4_pass = (
         n_en_test > 0
         and n_ro_test > 0
@@ -420,6 +427,7 @@ def run_qa_audit_on_iterables(
         and en_real_word_overcorrection == 0
         and ro_real_word_overcorrection == 0
         and gold_en_real_word_rewrites == 0
+        and contraction_vocab_overlap == 0
     )
     report["gates"]["gate4_noise_roundtrip"] = {
         "passed": gate4_pass,
@@ -431,6 +439,7 @@ def run_qa_audit_on_iterables(
         "en_real_word_overcorrection": en_real_word_overcorrection,
         "ro_real_word_overcorrection": ro_real_word_overcorrection,
         "gold_en_real_word_rewrites": gold_en_real_word_rewrites,
+        "contraction_vocab_overlap": contraction_vocab_overlap,
         "en_category_counts": dict(en_cat_counts),
         "ro_category_counts": dict(ro_cat_counts),
     }
