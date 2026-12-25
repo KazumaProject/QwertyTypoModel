@@ -1086,29 +1086,25 @@ def run_build(args: argparse.Namespace) -> None:
                 print(f"[RO] Progress: {ro_written:,}/{ro_target:,} (unique={len(ro_seen_hashes):,})", flush=True)
 
         if args.offline_synth_smoke:
-            base_kanas = [
-                "ありがとうございます", "こんにちはみなさん", "おはようございます", "おつかれさまでした", "よろしくおねがいいたします",
-                "きょうはあめがふっています", "あしたのよていをかくにんします", "らーめんをたべにいく",
-                "こーひーをのんでいます", "しんかんせんにのる", "すけじゅーるをちょうせいする", "ぷろじぇくとをすすめる",
-                "うちあわせをはじめる", "しゅっちょうのじゅんび", "だいじょうぶですか", "ほんとうにありがたい",
-            ]
-            suffixes = ("ね", "よ", "か", "かな", "よね", "ですね", "ですよ", "でした", "ます", "ました")
-            for i in range(val_ro_n * 3):
+            verbs = ("をみる", "へいく", "でまつ", "をよぶ", "ときく", "をはなす", "をしらべる", "をたずねる")
+            for p_idx, place in enumerate(JA_PROPER_NOUN_PLACES):
                 if len(val_ro_rows) >= val_ro_n:
                     break
-                k = base_kanas[i % len(base_kanas)] + suffixes[(i // len(base_kanas)) % len(suffixes)] + (
-                    "" if i < len(base_kanas) * len(suffixes) else "い" * ((i // (len(base_kanas) * len(suffixes))) % 3)
-                )
-                h = hashlib.blake2b(k.encode("utf-8"), digest_size=12).digest()
-                if h in ro_seen_hashes or leak_guard.is_ro_leaked(k):
-                    continue
-                ro_seen_hashes.add(h)
-                val_ro_rows.append({"kana": k, "source": SRC_RO_FINEWEB2, "len_bucket": 1, "is_guard": False})
+                for n_idx, name in enumerate(JA_PROPER_NOUN_SURNAMES):
+                    if len(val_ro_rows) >= val_ro_n:
+                        break
+                    k = f"{place}で{name}さん{verbs[(p_idx + n_idx) % len(verbs)]}"
+                    h = hashlib.blake2b(k.encode("utf-8"), digest_size=12).digest()
+                    if h in ro_seen_hashes or leak_guard.is_ro_leaked(k):
+                        continue
+                    ro_seen_hashes.add(h)
+                    val_ro_rows.append({"kana": k, "source": SRC_RO_FINEWEB2, "len_bucket": 1, "is_guard": False})
             leak_guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows)
             val_ro_path = tmp_dir / "val_ro.parquet"
             _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
             uploader.stage_file(val_ro_path, "eval/val_ro.parquet", keep_local=True)
 
+            suffixes = ("ね", "よ", "か", "かな", "よね", "ですね", "ですよ", "でした", "ます", "ました")
             for i in range(ro_target * 5):
                 if ro_written + len(ro_buf) >= ro_target:
                     break
