@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sumire-qwerty-typo"
+version = "0.1.0"
+description = "Sumire QWERTY English & Romaji Typo Correction Model — HF-native dataset pipeline, QA gates, and KTV4 NEON training"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+corpus = [
+    "datasets>=2.20",
+    "huggingface-hub>=0.24",
+    "pyarrow>=15.0",
+    "sudachipy>=0.6.8",
+    "sudachidict-core>=20240409",
+    "tqdm>=4.66",
+]
+train = [
+    "torch>=2.3",
+    "datasets>=2.20",
+    "huggingface-hub>=0.24",
+    "pyarrow>=15.0",
+    "tqdm>=4.66",
+]
+
+[tool.setuptools.packages.find]
+include = ["qwerty_typo*"]

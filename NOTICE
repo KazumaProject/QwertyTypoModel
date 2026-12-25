@@ -1,0 +1,44 @@
+# THIRD-PARTY DATA & SOFTWARE NOTICES
+
+This project (`QwertyTypoModel`) and any datasets/models built by its pipelines
+strictly use permissively licensed sources ONLY (ZERO CC-BY-SA, ZERO NC, ZERO ND).
+
+## 1. SCOWL / English Speller Database (ESDB) — Plain Word List (size <= 70, no AU)
+Copyright 2000-2026 by Kevin Atkinson
+
+Permission to use, copy, modify, distribute, and sell any part of the English
+Speller Database (ESDB, previously known as SCOWLv2), or word lists
+created from it, is hereby granted without fee, provided that the above
+copyright notice appears in all copies and that both the above copyright
+notice and this notice appear in supporting documentation. Kevin Atkinson
+makes no representations about the suitability of this database for any
+purpose. It is provided "as is" without express or implied warranty.
+
+The primary source of words for ESDB comes from 12dicts and ENABLE2K (Public Domain;
+Alan Beale). COCA 3-gram data usage complies with ESDB upstream terms.
+
+## 2. HuggingFaceFW / FineWeb & FineWeb-2 (`jpn_Jpan`)
+License: Open Data Commons Attribution License (ODC-By) v1.0
+Attribution: HuggingFaceFW FineWeb / FineWeb-2 Team (https://huggingface.co/HuggingFaceFW)
+
+## 3. OpenAssistant (`oasst1`, `oasst2`) & LLM-jp SFT/Chat Datasets
+- `OpenAssistant/oasst1`, `OpenAssistant/oasst2`: Apache-2.0
+- `llm-jp/magpie-sft-v1.0`, `llm-jp/oasst2-33k-ja`, `llm-jp/oasst1-21k-ja`: Apache-2.0
+- `llm-jp/hh-rlhf-12k-ja`: MIT
+
+## 4. Tatoeba Sentences (`eng_sentences`, `jpn_sentences`)
+License: CC-BY 2.0 FR (https://tatoeba.org/)
+
+## 5. Morphological Analysis & Japanese Lexicons
+- SudachiPy / SudachiDict core: Apache-2.0 (Works Applications)
+- Google Mozc OSS Dictionary: BSD-3-Clause
+
+## 6. Curated Sumire Manual Wordlists & Guard Phrases
+License: CC0-1.0 / MIT (KazumaProject)
+
+## 7. External Evaluation-Only Benchmarks (NEVER used in training)
+- GitHub Typo Corpus (Permissive OSS repositories)
+- JFLEG / Birkbeck / Holbrook / Aspell (Academic evaluation only)
+- Aalto 37k Mobile Keystrokes (Palin et al., MobileHCI '19 — Academic evaluation only)
+- JWTD v2 test split (CC-BY-SA 3.0 — Evaluation only, strictly excluded from training)
+- AJIMEE v1 / AJIMEE v2 / Anthy (Evaluation only, strictly excluded from training)

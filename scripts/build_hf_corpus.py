@@ -1,0 +1,908 @@
+#!/usr/bin/env python3
+"""HF-Native Streaming Corpus Builder for Sumire QWERTY English & Romaji Typo Model.
+
+Design guarantees:
+  - ZERO local Mac SSD pressure: streams directly from permissive HF datasets on Colab,
+    writes compact Zstd Parquet shards to /tmp, batch-commits to HF Dataset Repo via
+    `HfApi.create_commit`, and immediately deletes /tmp shards.
+  - Strict Permissive Licenses ONLY (ODC-By 1.0, Apache-2.0, MIT, BSD-3-Clause, CC-BY-2.0, CC0-1.0, SCOWL/HPND).
+  - ZERO CC-BY-SA, ZERO NC, ZERO ND.
+  - Built-in Zipf temperature cap (`cap(w)`), SCOWL-70 whitelist + misspelling deny-list,
+    modern Japanese reading overrides, bunsetsu slicing, and 0.000% EvalLeakGuard.
+  - Supports `--mode pilot` (1% = 300k EN + 150k RO), `--mode full` (30M EN + 15M RO),
+    and `--mode smoke` (tiny local E2E test without HF upload via `--dry-run-dir`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import multiprocessing as mp
+import os
+import random
+import re
+import shutil
+import sys
+import tempfile
+import time
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300, write_gold_benchmarks
+from qwerty_typo.leak_guard import EvalLeakGuard
+from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_records
+from qwerty_typo.resources import (
+    EN_MINIMAL_PAIRS,
+    JA_GUARD_TEMPLATES,
+    JA_PROPER_NOUN_PLACES,
+    JA_PROPER_NOUN_SURNAMES,
+    KNOWN_EN_MISSPELLINGS_DENY,
+    MODERN_JA_READING_OVERRIDES,
+    compute_en_word_cap,
+    load_en_clean_lexicon,
+)
+from qwerty_typo.romaji import kana_to_romaji, romaji_to_kana
+from qwerty_typo.vocab import (
+    MAX_EN_LEFT_CTX_CHARS,
+    MAX_RO_INPUT_LEN,
+    is_valid_en_word,
+    normalize_ascii_text,
+    normalize_en_left_context,
+    save_vocabs,
+)
+
+# ---------------------------------------------------------------------------
+# Regexes & text filters
+# ---------------------------------------------------------------------------
+
+RE_EN_TOKEN = re.compile(r"[A-Za-z]+(?:['’\-][A-Za-z]+)*")
+RE_URL = re.compile(r"https?://\S+|www\.\S+")
+RE_CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+RE_MD_PREFIX = re.compile(r"^\s*(?:[#>*\-+]+|\d+[.)．、])\s*")
+RE_JA_SENT_SPLIT = re.compile(r"(?<=[。！？\n])")
+RE_EN_SENT_SPLIT = re.compile(r"(?<=[.!?\n])\s+")
+RE_HAS_JA = re.compile(r"[\u3041-\u3096\u30A1-\u30F6\u4E00-\u9FFF]")
+RE_HAS_ASCII_LETTER = re.compile(r"[A-Za-z]")
+RE_BAD_WEB_NOISE = re.compile(r"(?:http|www\.|\.com|\.jp|\.html|copyright|all rights reserved)", re.IGNORECASE)
+
+_KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
+BUNSETSU_HEAD_POS = frozenset({"名詞", "代名詞", "動詞", "形容詞", "形状詞", "副詞", "連体詞", "接続詞", "感動詞", "接頭辞"})
+NON_HEAD_POS2 = frozenset({"非自立可能", "非自立"})
+
+EN_SCHEMA = pa.schema(
+    [
+        ("left_ctx", pa.string()),
+        ("word", pa.string()),
+        ("source", pa.uint8()),
+        ("freq_tier", pa.uint8()),
+        ("is_guard", pa.bool_()),
+    ]
+)
+
+RO_SCHEMA = pa.schema(
+    [
+        ("kana", pa.string()),
+        ("source", pa.uint8()),
+        ("len_bucket", pa.uint8()),
+        ("is_guard", pa.bool_()),
+    ]
+)
+
+# Source IDs
+SRC_EN_FINEWEB = 1
+SRC_EN_OASST = 2
+SRC_EN_TATOEBA = 3
+SRC_EN_LEXICON_SYNTH = 4
+SRC_EN_GUARD = 5
+
+SRC_RO_FINEWEB2 = 11
+SRC_RO_LLMJP = 12
+SRC_RO_TATOEBA = 13
+SRC_RO_GUARD = 14
+
+
+# ---------------------------------------------------------------------------
+# Streaming helpers with retry
+# ---------------------------------------------------------------------------
+
+def _iter_hf_text_stream(
+    repo_id: str,
+    name: Optional[str],
+    split: str,
+    text_field: str,
+    max_docs: int,
+    skip_docs: int = 0,
+    lang_filter: Optional[tuple[str, str]] = None,
+) -> Iterator[str]:
+    from datasets import load_dataset
+
+    for attempt in range(5):
+        try:
+            kwargs: dict[str, Any] = {"split": split, "streaming": True}
+            if name is not None:
+                kwargs["name"] = name
+            ds = load_dataset(repo_id, **kwargs)
+            seen = 0
+            yielded = 0
+            for row in ds:
+                if lang_filter is not None:
+                    fk, fv = lang_filter
+                    if row.get(fk) != fv:
+                        continue
+                if seen < skip_docs:
+                    seen += 1
+                    continue
+                seen += 1
+                if text_field == "conversations":
+                    convs = row.get("conversations")
+                    if isinstance(convs, list):
+                        for turn in convs:
+                            if isinstance(turn, dict):
+                                txt = turn.get("content") or turn.get("value") or ""
+                                if isinstance(txt, str) and txt.strip():
+                                    yield txt
+                                    yielded += 1
+                                    if yielded >= max_docs:
+                                        return
+                else:
+                    txt = row.get(text_field)
+                    if isinstance(txt, str) and txt.strip():
+                        yield txt
+                        yielded += 1
+                        if yielded >= max_docs:
+                            return
+            return
+        except Exception as e:
+            wait = min(60, 5 * (2**attempt))
+            print(f"[WARN] HF stream {repo_id} ({name}) failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...", flush=True)
+            time.sleep(wait)
+    raise RuntimeError(f"Failed to stream {repo_id} ({name}) after 5 retries")
+
+
+# ---------------------------------------------------------------------------
+# English extraction & online Zipf frequency ranker
+# ---------------------------------------------------------------------------
+
+def extract_en_pairs_from_text(
+    text: str,
+    clean_en_vocab: frozenset[str],
+) -> list[tuple[str, str]]:
+    """Extract clean `(left_ctx, word)` pairs from raw English prose without splitting contractions."""
+    if not text or len(text) < 15:
+        return []
+    cleaned = RE_CODE_BLOCK.sub(" ", text)
+    cleaned = RE_URL.sub(" ", cleaned)
+    pairs: list[tuple[str, str]] = []
+    for sent in RE_EN_SENT_SPLIT.split(cleaned):
+        sent = sent.strip()
+        if len(sent) < 10 or len(sent) > 500 or RE_BAD_WEB_NOISE.search(sent):
+            continue
+        norm_sent = normalize_ascii_text(sent)
+        matches = list(RE_EN_TOKEN.finditer(norm_sent))
+        if len(matches) < 2:
+            continue
+        for idx, m in enumerate(matches):
+            w = m.group(0).strip("'-")
+            if len(w) < 2 or not is_valid_en_word(w):
+                continue
+            if w not in clean_en_vocab or w in KNOWN_EN_MISSPELLINGS_DENY:
+                continue
+            raw_left = norm_sent[: m.start()]
+            left_ctx = normalize_en_left_context(raw_left, max_chars=MAX_EN_LEFT_CTX_CHARS)
+            pairs.append((left_ctx, w))
+    return pairs
+
+
+def estimate_en_word_ranks(
+    clean_en_vocab: frozenset[str],
+    docs_iter: Iterator[str],
+) -> dict[str, int]:
+    """Compute modern English word ranks strictly from ODC-By FineWeb stream (zero CC-BY-SA wordfreq!)."""
+    counts: Counter[str] = Counter()
+    for doc in docs_iter:
+        norm = normalize_ascii_text(RE_URL.sub(" ", doc))
+        for m in RE_EN_TOKEN.finditer(norm):
+            w = m.group(0).strip("'-")
+            if w in clean_en_vocab and w not in KNOWN_EN_MISSPELLINGS_DENY:
+                counts[w] += 1
+    ranks: dict[str, int] = {}
+    for rank_idx, (w, _) in enumerate(counts.most_common(), start=1):
+        ranks[w] = rank_idx
+    # Assign deterministic tail rank for unseen SCOWL words
+    tail = len(ranks) + 1
+    for w in sorted(clean_en_vocab):
+        if w not in ranks:
+            ranks[w] = tail
+            tail += 1
+    return ranks
+
+
+# ---------------------------------------------------------------------------
+# Japanese SudachiPy parallel worker for reading extraction & bunsetsu slicing
+# ---------------------------------------------------------------------------
+
+_WORKER_TOKENIZER: Any = None
+_WORKER_MODE: Any = None
+
+
+def _init_ja_worker() -> None:
+    global _WORKER_TOKENIZER, _WORKER_MODE
+    import sudachipy
+
+    _WORKER_TOKENIZER = sudachipy.Dictionary(dict="core").create()
+    _WORKER_MODE = sudachipy.SplitMode.C
+
+
+def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
+    """Worker: convert raw Japanese texts into clean modern smartphone hiragana bunsetsu/short sentences."""
+    global _WORKER_TOKENIZER, _WORKER_MODE
+    if _WORKER_TOKENIZER is None:
+        _init_ja_worker()
+
+    out: list[tuple[str, int]] = []
+    for raw in texts:
+        if not raw or not RE_HAS_JA.search(raw):
+            continue
+        cleaned = RE_CODE_BLOCK.sub("\n", raw)
+        cleaned = RE_URL.sub(" ", cleaned)
+        for sent in RE_JA_SENT_SPLIT.split(cleaned):
+            sent = RE_MD_PREFIX.sub("", sent).strip()
+            if len(sent) < 4 or len(sent) > 120:
+                continue
+            if RE_HAS_ASCII_LETTER.search(sent) or RE_BAD_WEB_NOISE.search(sent):
+                continue
+            # Require predominantly Japanese characters
+            ja_chars = len(RE_HAS_JA.findall(sent))
+            if ja_chars / max(1, len(sent)) < 0.70:
+                continue
+
+            try:
+                morphemes = _WORKER_TOKENIZER.tokenize(sent, _WORKER_MODE)
+            except Exception:
+                continue
+
+            # Group into bunsetsu with MODERN_JA_READING_OVERRIDES
+            bunsetsu_list: list[str] = []
+            cur: list[str] = []
+            valid_sent = True
+            for m in morphemes:
+                surf = m.surface()
+                pos = m.part_of_speech()
+                pos0 = pos[0] if pos else ""
+                pos1 = pos[1] if len(pos) > 1 else ""
+                if pos0 in ("補助記号", "空白"):
+                    if cur:
+                        bunsetsu_list.append("".join(cur))
+                        cur = []
+                    continue
+                if pos0 == "記号":
+                    valid_sent = False
+                    break
+
+                override = MODERN_JA_READING_OVERRIDES.get(surf)
+                if override is not None:
+                    yomi = override
+                else:
+                    rf = m.reading_form()
+                    if not rf or rf == "*":
+                        yomi = surf.translate(_KATA_TO_HIRA)
+                    else:
+                        yomi = rf.translate(_KATA_TO_HIRA)
+                    # Extra guard against archaic Sudachi readings
+                    if surf == "私" and yomi == "わたくし":
+                        yomi = "わたし"
+                    elif surf == "今日" and yomi == "こんにち":
+                        yomi = "きょう"
+                    elif surf == "日本" and yomi == "にっぽん":
+                        yomi = "にほん"
+
+                if not yomi or any(ch not in HIRAGANA_AND_LONG for ch in yomi):
+                    valid_sent = False
+                    break
+
+                is_head = (pos0 in BUNSETSU_HEAD_POS) and (pos1 not in NON_HEAD_POS2)
+                if is_head and cur:
+                    bunsetsu_list.append("".join(cur))
+                    cur = [yomi]
+                else:
+                    cur.append(yomi)
+
+            if cur:
+                bunsetsu_list.append("".join(cur))
+            if not valid_sent or not bunsetsu_list:
+                continue
+
+            # Emit natural 1..4 bunsetsu slices matching smartphone composing lengths (3..32 kana)
+            nb = len(bunsetsu_list)
+            for start in range(nb):
+                acc = ""
+                for span in range(1, min(5, nb - start + 1)):
+                    acc += bunsetsu_list[start + span - 1]
+                    kl = len(acc)
+                    if kl < 3:
+                        continue
+                    if kl > 32:
+                        break
+                    # Check romaji length fits MAX_RO_INPUT_LEN
+                    if kl * 2 + 4 > MAX_RO_INPUT_LEN:
+                        break
+                    if kl <= 6:
+                        bucket = 0
+                    elif kl <= 15:
+                        bucket = 1
+                    else:
+                        bucket = 2
+                    out.append((acc, bucket))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Guard & Synthetic Long-Tail generators (CC0-1.0)
+# ---------------------------------------------------------------------------
+
+def generate_en_guard_rows(
+    guard_words: frozenset[str],
+    clean_en_vocab: frozenset[str],
+    target_n: int,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    templates = [
+        ("i_use", ""), ("check_on", ""), ("open", ""), ("install", ""),
+        ("update", ""), ("running", ""), ("using", ""), ("in", ""), ("", ""),
+    ]
+    gw_list = sorted(w for w in guard_words if w in clean_en_vocab and is_valid_en_word(w))
+    rows: list[dict[str, Any]] = []
+    # Minimal pairs with rich unambiguous context
+    mp_contexts: list[tuple[str, str]] = [
+        ("he_came", "from"), ("message_sent", "from"), ("far_away", "from"),
+        ("fill_out_this", "form"), ("application", "form"), ("in_the", "form"),
+        ("over", "there"), ("is_anyone", "there"), ("put_it", "there"),
+        ("in", "their"), ("that_is", "their"), ("with", "their"),
+        ("i_think", "they're"), ("because", "they're"), ("know_if", "they're"),
+        ("the_dog_wagged", "its"), ("on", "its"), ("lost", "its"),
+        ("i_think", "it's"), ("because", "it's"), ("maybe", "it's"),
+        ("is_that", "your"), ("check", "your"), ("send", "your"),
+        ("i_think", "you're"), ("glad", "you're"), ("if", "you're"),
+        ("better", "than"), ("more", "than"), ("other", "than"),
+        ("and", "then"), ("back", "then"), ("until", "then"),
+        ("very", "quiet"), ("please_be", "quiet"), ("stay", "quiet"),
+        ("is", "quite"), ("not", "quite"), ("was", "quite"),
+        ("do_not", "lose"), ("will", "lose"), ("might", "lose"),
+        ("feels", "loose"), ("is_too", "loose"), ("came", "loose"),
+        ("check_the", "weather"), ("nice", "weather"), ("bad", "weather"),
+        ("know", "whether"), ("ask", "whether"), ("unsure", "whether"),
+    ]
+    for _ in range(target_n):
+        if rng.random() < 0.30:
+            ctx, w = rng.choice(mp_contexts)
+            if w in clean_en_vocab:
+                rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 1, "is_guard": False})
+                continue
+        w = rng.choice(gw_list)
+        ctx = rng.choice(templates)[0]
+        rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 6, "is_guard": True})
+    return rows
+
+
+def generate_ro_guard_rows(target_n: int, rng: random.Random) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for _ in range(target_n):
+        tmpl = rng.choice(JA_GUARD_TEMPLATES)
+        if "{name}" in tmpl:
+            kana = tmpl.format(name=rng.choice(JA_PROPER_NOUN_SURNAMES))
+        else:
+            kana = tmpl.format(place=rng.choice(JA_PROPER_NOUN_PLACES))
+        kl = len(kana)
+        bucket = 0 if kl <= 6 else (1 if kl <= 15 else 2)
+        rows.append({"kana": kana, "source": SRC_RO_GUARD, "len_bucket": bucket, "is_guard": True})
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# HF Batch Commit uploader (zero local disk accumulation)
+# ---------------------------------------------------------------------------
+
+class HFShardUploader:
+    def __init__(
+        self,
+        repo_id: Optional[str],
+        path_prefix: str,
+        dry_run_dir: Optional[Path] = None,
+        batch_size: int = 8,
+    ) -> None:
+        self.repo_id = repo_id
+        self.path_prefix = path_prefix.strip("/")
+        self.dry_run_dir = dry_run_dir
+        self.batch_size = batch_size
+        self.pending: list[tuple[Path, str]] = []
+        self.existing_files: set[str] = set()
+        self.api: Any = None
+        self.total_uploaded_bytes = 0
+        self.total_commits = 0
+
+        if self.dry_run_dir is not None:
+            self.dry_run_dir.mkdir(parents=True, exist_ok=True)
+        elif self.repo_id:
+            from huggingface_hub import HfApi
+
+            self.api = HfApi()
+            self.api.create_repo(repo_id=self.repo_id, repo_type="dataset", private=True, exist_ok=True)
+            self.existing_files = set(self.api.list_repo_files(repo_id=self.repo_id, repo_type="dataset"))
+
+    def remote_path(self, rel: str) -> str:
+        rel = rel.lstrip("/")
+        return f"{self.path_prefix}/{rel}" if self.path_prefix else rel
+
+    def already_exists(self, rel: str) -> bool:
+        rp = self.remote_path(rel)
+        if self.dry_run_dir is not None:
+            return (self.dry_run_dir / rp).exists()
+        return rp in self.existing_files
+
+    def stage_file(self, local_path: Path, rel: str, delete_after_flush: bool = True) -> None:
+        rp = self.remote_path(rel)
+        if self.dry_run_dir is not None:
+            dest = self.dry_run_dir / rp
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(local_path, dest)
+            self.total_uploaded_bytes += dest.stat().st_size
+            if delete_after_flush and local_path.exists():
+                local_path.unlink()
+            return
+        self.pending.append((local_path, rp))
+        if len(self.pending) >= self.batch_size:
+            self.flush(commit_message=f"Add {len(self.pending)} shards under {self.path_prefix}")
+
+    def flush(self, commit_message: str) -> None:
+        if not self.pending or self.dry_run_dir is not None:
+            return
+        from huggingface_hub import CommitOperationAdd
+
+        ops = [
+            CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(lp))
+            for lp, rp in self.pending
+        ]
+        batch_bytes = sum(lp.stat().st_size for lp, _ in self.pending)
+        for attempt in range(5):
+            try:
+                self.api.create_commit(
+                    repo_id=self.repo_id,
+                    repo_type="dataset",
+                    operations=ops,
+                    commit_message=commit_message,
+                )
+                break
+            except Exception as e:
+                wait = min(90, 10 * (2**attempt))
+                print(f"[WARN] HF create_commit failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...", flush=True)
+                time.sleep(wait)
+        else:
+            raise RuntimeError("HF create_commit failed after 5 retries")
+
+        self.total_uploaded_bytes += batch_bytes
+        self.total_commits += 1
+        for lp, rp in self.pending:
+            self.existing_files.add(rp)
+            if lp.exists():
+                lp.unlink()
+        print(
+            f"[HF] Committed {len(self.pending)} files ({batch_bytes / (1024*1024):.1f} MB) -> {self.repo_id} "
+            f"(total commits={self.total_commits}, total={self.total_uploaded_bytes / (1024*1024):.1f} MB)",
+            flush=True,
+        )
+        self.pending.clear()
+
+
+def _write_parquet_zstd(rows: list[dict[str, Any]], schema: pa.Schema, out_path: Path) -> None:
+    cols = {field.name: [r[field.name] for r in rows] for field in schema}
+    table = pa.Table.from_pydict(cols, schema=schema)
+    pq.write_table(table, out_path, compression="zstd", compression_level=6)
+
+
+# ---------------------------------------------------------------------------
+# Main build pipeline
+# ---------------------------------------------------------------------------
+
+def run_build(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    rng = random.Random(args.seed)
+    clean_en_vocab, _, guard_words = load_en_clean_lexicon()
+    print(f"[INIT] Loaded SCOWL-70 + Sumire manual clean EN lexicon: {len(clean_en_vocab):,} words", flush=True)
+
+    if args.mode == "smoke":
+        en_target = 6_000
+        ro_target = 3_000
+        shard_size = 3_000
+        val_en_n = 500
+        val_ro_n = 500
+        rank_docs = 500
+        cap_scale = 0.002
+        path_prefix = args.path_prefix or "smoke"
+    elif args.mode == "pilot":
+        en_target = 300_000
+        ro_target = 150_000
+        shard_size = 150_000
+        val_en_n = 5_000
+        val_ro_n = 5_000
+        rank_docs = 30_000
+        cap_scale = 0.01
+        path_prefix = args.path_prefix or "pilot"
+    else:  # full
+        en_target = 30_000_000
+        ro_target = 15_000_000
+        shard_size = 500_000
+        val_en_n = 20_000
+        val_ro_n = 20_000
+        rank_docs = 150_000
+        cap_scale = 1.0
+        path_prefix = args.path_prefix or "v1"
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sumire_qwerty_build_"))
+    try:
+        uploader = HFShardUploader(
+            repo_id=None if args.dry_run_dir else args.hf_repo,
+            path_prefix=path_prefix,
+            dry_run_dir=Path(args.dry_run_dir) if args.dry_run_dir else None,
+            batch_size=args.batch_commit_size,
+        )
+
+        # 1. Register Gold 600 + External eval sets into LeakGuard FIRST
+        leak_guard = EvalLeakGuard()
+        gold_dir = tmp_dir / "eval"
+        gold_en_path, gold_ro_path = write_gold_benchmarks(gold_dir)
+        gold_en = build_gold_en_300()
+        gold_ro = build_gold_ro_300()
+        leak_guard.register_en_eval_pairs((g["left_ctx"], g["tgt"]) for g in gold_en if g["left_ctx"])
+        leak_guard.register_ro_eval_kana(romaji_to_kana(g["tgt"]) for g in gold_ro if g["category"] != "clean_prefix")
+        uploader.stage_file(gold_en_path, "eval/gold_en_300.jsonl")
+        uploader.stage_file(gold_ro_path, "eval/gold_ro_300.jsonl")
+
+        # Stage vocabs & NOTICE
+        vocab_dir = tmp_dir / "meta"
+        save_vocabs(vocab_dir)
+        uploader.stage_file(vocab_dir / "char_vocab.json", "meta/char_vocab.json")
+        uploader.stage_file(vocab_dir / "tag_vocab.json", "meta/tag_vocab.json")
+        notice_copy = tmp_dir / "NOTICE"
+        shutil.copy2(REPO_ROOT / "NOTICE", notice_copy)
+        uploader.stage_file(notice_copy, "NOTICE")
+
+        # 2. Build English rank table (from FineWeb ODC-By stream or smoke synth)
+        if args.offline_synth_smoke:
+            print("[EN] Offline synthetic smoke mode enabled (no network streams)", flush=True)
+            en_ranks = {w: i + 1 for i, w in enumerate(sorted(clean_en_vocab))}
+        else:
+            print(f"[EN] Estimating modern English ranks from FineWeb ({rank_docs:,} docs, ODC-By 1.0)...", flush=True)
+            rank_iter = _iter_hf_text_stream(
+                "HuggingFaceFW/fineweb", "sample-10BT", "train", "text", max_docs=rank_docs, skip_docs=0
+            )
+            en_ranks = estimate_en_word_ranks(clean_en_vocab, rank_iter)
+            print(f"[EN] Ranked {len(en_ranks):,} clean SCOWL words.", flush=True)
+
+        # 3. Build Fixed Val EN first (from dedicated skip offset so train never overlaps)
+        print(f"[EN] Collecting fixed Val EN ({val_en_n:,})...", flush=True)
+        val_en_rows: list[dict[str, Any]] = []
+        if args.offline_synth_smoke:
+            sample_words = sorted(w for w in clean_en_vocab if len(w) >= 3)[:20_000]
+            for i in range(val_en_n):
+                w = sample_words[i % len(sample_words)]
+                ctx = f"test_context_{i % 50}"
+                val_en_rows.append({"left_ctx": normalize_en_left_context(ctx), "word": w, "source": SRC_EN_FINEWEB, "freq_tier": 2, "is_guard": False})
+        else:
+            val_en_iter = _iter_hf_text_stream(
+                "HuggingFaceFW/fineweb", "sample-10BT", "train", "text", max_docs=50_000, skip_docs=rank_docs
+            )
+            val_word_counts: Counter[str] = Counter()
+            for doc in val_en_iter:
+                for ctx, w in extract_en_pairs_from_text(doc, clean_en_vocab):
+                    if val_word_counts[w] >= 15:
+                        continue
+                    if leak_guard.is_en_leaked(ctx, w):
+                        continue
+                    val_word_counts[w] += 1
+                    _, tier = compute_en_word_cap(en_ranks.get(w, 150_000), scale=1.0)
+                    val_en_rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": tier, "is_guard": False})
+                    if len(val_en_rows) >= val_en_n:
+                        break
+                if len(val_en_rows) >= val_en_n:
+                    break
+        leak_guard.register_en_eval_pairs((r["left_ctx"], r["word"]) for r in val_en_rows if r["left_ctx"])
+        val_en_path = tmp_dir / "val_en.parquet"
+        _write_parquet_zstd(val_en_rows, EN_SCHEMA, val_en_path)
+        uploader.stage_file(val_en_path, "eval/val_en.parquet")
+
+        # 4. Build Train EN shards with online Zipf cap(w)
+        print(f"[EN] Building Train EN ({en_target:,} rows, shard={shard_size:,})...", flush=True)
+        en_counts: Counter[str] = Counter()
+        en_caps = {w: compute_en_word_cap(rk, scale=cap_scale) for w, rk in en_ranks.items()}
+        en_buf: list[dict[str, Any]] = []
+        en_shard_idx = 0
+        en_written = 0
+        en_qa_sample: list[dict[str, Any]] = []
+        qa_sample_cap = 30_000
+
+        def _flush_en_shard(force: bool = False) -> None:
+            nonlocal en_shard_idx, en_written
+            while len(en_buf) >= shard_size or (force and en_buf):
+                chunk = en_buf[:shard_size]
+                del en_buf[: len(chunk)]
+                rel = f"en_train/shard_{en_shard_idx:04d}.parquet"
+                if not uploader.already_exists(rel):
+                    p = tmp_dir / f"en_shard_{en_shard_idx:04d}.parquet"
+                    _write_parquet_zstd(chunk, EN_SCHEMA, p)
+                    uploader.stage_file(p, rel)
+                # Reservoir-like QA sample
+                if len(en_qa_sample) < qa_sample_cap:
+                    need = min(len(chunk), qa_sample_cap - len(en_qa_sample))
+                    en_qa_sample.extend(rng.sample(chunk, need))
+                en_written += len(chunk)
+                en_shard_idx += 1
+                print(f"[EN] Progress: {en_written:,}/{en_target:,} (unique={len(en_counts):,})", flush=True)
+
+        # 4a. Guard + Minimal Pairs
+        en_guard_target = max(1_000, int(en_target * 0.04))
+        for row in generate_en_guard_rows(guard_words, clean_en_vocab, en_guard_target, rng):
+            if not leak_guard.is_en_leaked(row["left_ctx"], row["word"]):
+                en_buf.append(row)
+                en_counts[row["word"]] += 1
+                if len(en_buf) >= shard_size:
+                    _flush_en_shard()
+
+        # 4b. Stream Permissive EN sources (OpenAssistant Apache-2.0 -> FineWeb ODC-By 1.0)
+        if args.offline_synth_smoke:
+            vocab_list = sorted(clean_en_vocab)
+            while en_written + len(en_buf) < en_target:
+                w = rng.choice(vocab_list)
+                ctx = normalize_en_left_context(f"i want to {rng.choice(vocab_list[:500])}")
+                if leak_guard.is_en_leaked(ctx, w):
+                    continue
+                cap, tier = en_caps.get(w, (30, 6))
+                if en_counts[w] >= cap:
+                    continue
+                en_counts[w] += 1
+                en_buf.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": tier, "is_guard": False})
+                if len(en_buf) >= shard_size:
+                    _flush_en_shard()
+        else:
+            en_sources: list[tuple[int, int, Iterator[str]]] = [
+                (
+                    SRC_EN_OASST,
+                    int(en_target * 0.12),
+                    _iter_hf_text_stream("OpenAssistant/oasst2", None, "train", "text", max_docs=200_000, lang_filter=("lang", "en")),
+                ),
+                (
+                    SRC_EN_FINEWEB,
+                    en_target,
+                    _iter_hf_text_stream(
+                        "HuggingFaceFW/fineweb", "sample-10BT", "train", "text",
+                        max_docs=20_000_000, skip_docs=rank_docs + 60_000,
+                    ),
+                ),
+            ]
+            for src_id, src_limit, doc_iter in en_sources:
+                src_added = 0
+                for doc in doc_iter:
+                    if en_written + len(en_buf) >= en_target or src_added >= src_limit:
+                        break
+                    for ctx, w in extract_en_pairs_from_text(doc, clean_en_vocab):
+                        cap, tier = en_caps.get(w, (30, 6))
+                        if en_counts[w] >= cap:
+                            continue
+                        if leak_guard.is_en_leaked(ctx, w):
+                            continue
+                        en_counts[w] += 1
+                        en_buf.append({"left_ctx": ctx, "word": w, "source": src_id, "freq_tier": tier, "is_guard": False})
+                        src_added += 1
+                        if len(en_buf) >= shard_size:
+                            _flush_en_shard()
+                        if en_written + len(en_buf) >= en_target or src_added >= src_limit:
+                            break
+        _flush_en_shard(force=True)
+        uploader.flush("Commit English shards")
+
+        # 5. Build Val RO + Train RO via parallel SudachiPy workers
+        print(f"[RO] Building Val RO ({val_ro_n:,}) & Train RO ({ro_target:,}) with {args.workers} workers...", flush=True)
+        val_ro_rows: list[dict[str, Any]] = []
+        ro_seen_hashes: set[bytes] = set()
+        ro_buf: list[dict[str, Any]] = []
+        ro_shard_idx = 0
+        ro_written = 0
+        ro_qa_sample: list[dict[str, Any]] = []
+
+        def _flush_ro_shard(force: bool = False) -> None:
+            nonlocal ro_shard_idx, ro_written
+            while len(ro_buf) >= shard_size or (force and ro_buf):
+                chunk = ro_buf[:shard_size]
+                del ro_buf[: len(chunk)]
+                rel = f"ro_train/shard_{ro_shard_idx:04d}.parquet"
+                if not uploader.already_exists(rel):
+                    p = tmp_dir / f"ro_shard_{ro_shard_idx:04d}.parquet"
+                    _write_parquet_zstd(chunk, RO_SCHEMA, p)
+                    uploader.stage_file(p, rel)
+                if len(ro_qa_sample) < qa_sample_cap:
+                    need = min(len(chunk), qa_sample_cap - len(ro_qa_sample))
+                    ro_qa_sample.extend(rng.sample(chunk, need))
+                ro_written += len(chunk)
+                ro_shard_idx += 1
+                print(f"[RO] Progress: {ro_written:,}/{ro_target:,} (unique={len(ro_seen_hashes):,})", flush=True)
+
+        if args.offline_synth_smoke:
+            base_kanas = [
+                "ありがとう", "こんにちは", "おはよう", "おつかれさまです", "よろしくおねがいします",
+                "きょうはあめがふっている", "あしたのよていをかくにんする", "らーめんをたべる",
+                "こーひーをのむ", "しんかんせん", "すけじゅーる", "ぷろじぇくと", "きゃんせる",
+                "うちあわせ", "しゅっちょう", "だいじょうぶ", "ほんとうにありがとう", "がっこうにいく",
+            ]
+            for i in range(val_ro_n):
+                k = base_kanas[i % len(base_kanas)] + ("よ" if i >= len(base_kanas) else "")
+                if not leak_guard.is_ro_leaked(k):
+                    val_ro_rows.append({"kana": k, "source": SRC_RO_FINEWEB2, "len_bucket": 1, "is_guard": False})
+            leak_guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows)
+            val_ro_path = tmp_dir / "val_ro.parquet"
+            _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
+            uploader.stage_file(val_ro_path, "eval/val_ro.parquet")
+
+            for row in generate_ro_guard_rows(ro_target, rng):
+                if not leak_guard.is_ro_leaked(row["kana"]):
+                    ro_buf.append(row)
+                    if len(ro_buf) >= shard_size:
+                        _flush_ro_shard()
+            _flush_ro_shard(force=True)
+        else:
+            # First add curated Japanese guard rows
+            ro_guard_target = max(1_000, int(ro_target * 0.05))
+            ro_guard_rows = generate_ro_guard_rows(ro_guard_target, rng)
+
+            def _batched(it: Iterator[str], batch_n: int = 2000) -> Iterator[list[str]]:
+                b: list[str] = []
+                for x in it:
+                    b.append(x)
+                    if len(b) >= batch_n:
+                        yield b
+                        b = []
+                if b:
+                    yield b
+
+            # 5a. Val RO in dedicated pool so early break cleanly terminates workers
+            with mp.Pool(processes=args.workers, initializer=_init_ja_worker) as val_pool:
+                val_ro_stream = _iter_hf_text_stream(
+                    "HuggingFaceFW/fineweb-2", "jpn_Jpan", "train", "text", max_docs=10_000, skip_docs=0
+                )
+                for slice_list in val_pool.imap_unordered(_ja_chunk_to_kana_slices, _batched(val_ro_stream, 500)):
+                    for kana, bkt in slice_list:
+                        h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
+                        if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
+                            continue
+                        ro_seen_hashes.add(h)
+                        val_ro_rows.append({"kana": kana, "source": SRC_RO_FINEWEB2, "len_bucket": bkt, "is_guard": False})
+                        if len(val_ro_rows) >= val_ro_n:
+                            break
+                    if len(val_ro_rows) >= val_ro_n:
+                        break
+            leak_guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows)
+            val_ro_path = tmp_dir / "val_ro.parquet"
+            _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
+            uploader.stage_file(val_ro_path, "eval/val_ro.parquet")
+
+            # Add guard rows after Val is registered
+            for row in ro_guard_rows:
+                if not leak_guard.is_ro_leaked(row["kana"]):
+                    ro_buf.append(row)
+                    if len(ro_buf) >= shard_size:
+                        _flush_ro_shard()
+
+            # 5b. Train RO streams (llm-jp Apache-2.0 -> FineWeb-2 jpn_Jpan ODC-By 1.0)
+            ro_sources: list[tuple[int, int, Iterator[str]]] = [
+                (
+                    SRC_RO_LLMJP,
+                    int(ro_target * 0.08),
+                    _iter_hf_text_stream("llm-jp/oasst2-33k-ja", None, "train", "conversations", max_docs=80_000),
+                ),
+                (
+                    SRC_RO_LLMJP,
+                    int(ro_target * 0.14),
+                    _iter_hf_text_stream("llm-jp/magpie-sft-v1.0", None, "train", "conversations", max_docs=250_000),
+                ),
+                (
+                    SRC_RO_FINEWEB2,
+                    ro_target,
+                    _iter_hf_text_stream(
+                        "HuggingFaceFW/fineweb-2", "jpn_Jpan", "train", "text",
+                        max_docs=15_000_000, skip_docs=15_000,
+                    ),
+                ),
+            ]
+            # Balance length buckets roughly (short<=6: 25%, mid 7-15: 45%, long 16-32: 30%)
+            bucket_caps = {
+                0: int(ro_target * 0.27),
+                1: int(ro_target * 0.48),
+                2: int(ro_target * 0.32),
+            }
+            bucket_counts: Counter[int] = Counter()
+
+            with mp.Pool(processes=args.workers, initializer=_init_ja_worker) as pool:
+                for src_id, src_limit, doc_iter in ro_sources:
+                    src_added = 0
+                    for slice_list in pool.imap_unordered(_ja_chunk_to_kana_slices, _batched(doc_iter, 1000)):
+                        for kana, bkt in slice_list:
+                            if bucket_counts[bkt] >= bucket_caps[bkt]:
+                                continue
+                            h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
+                            if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
+                                continue
+                            ro_seen_hashes.add(h)
+                            bucket_counts[bkt] += 1
+                            ro_buf.append({"kana": kana, "source": src_id, "len_bucket": bkt, "is_guard": False})
+                            src_added += 1
+                            if len(ro_buf) >= shard_size:
+                                _flush_ro_shard()
+                            if ro_written + len(ro_buf) >= ro_target or src_added >= src_limit:
+                                break
+                        if ro_written + len(ro_buf) >= ro_target or src_added >= src_limit:
+                            break
+            _flush_ro_shard(force=True)
+            uploader.flush("Commit Romaji shards")
+
+        # 6. Run automated 6-Gate QA audit on collected samples
+        print("[QA] Running automated 6-gate QA audit...", flush=True)
+        qa_report = run_qa_audit_on_records(
+            en_rows=en_qa_sample,
+            ro_rows=ro_qa_sample,
+            val_en_rows=val_en_rows,
+            val_ro_rows=val_ro_rows,
+            noise_sample_n=min(20_000, len(en_qa_sample) + len(ro_qa_sample)),
+            seed=args.seed,
+        )
+        qa_report["build_meta"] = {
+            "mode": args.mode,
+            "path_prefix": path_prefix,
+            "en_written": en_written,
+            "ro_written": ro_written,
+            "en_shards": en_shard_idx,
+            "ro_shards": ro_shard_idx,
+            "val_en": len(val_en_rows),
+            "val_ro": len(val_ro_rows),
+            "elapsed_sec": round(time.time() - t0, 1),
+            "leak_guard_build_summary": leak_guard.summary.to_dict(),
+        }
+        qa_path = tmp_dir / "qa_audit_report.json"
+        qa_path.write_text(json.dumps(qa_report, ensure_ascii=False, indent=2), encoding="utf-8")
+        uploader.stage_file(qa_path, "audit/qa_audit_report.json")
+        uploader.flush("Commit QA audit report & metadata")
+
+        print(json.dumps({k: v for k, v in qa_report.items() if k != "inspection_samples"}, ensure_ascii=False, indent=2))
+        if not qa_report["all_passed"]:
+            print("[QA] FAILED: One or more QA gates did not pass! Inspect audit/qa_audit_report.json.", file=sys.stderr)
+            sys.exit(2)
+        print(f"[DONE] Build & QA PASSED in {time.time() - t0:.1f}s (EN={en_written:,}, RO={ro_written:,})", flush=True)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        gc.collect()
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Build HF-native Sumire QWERTY English & Romaji corpus.")
+    p.add_argument("--mode", choices=("smoke", "pilot", "full"), default="pilot")
+    p.add_argument("--hf-repo", type=str, default="KazumaNaka/sumire-qwerty-typo-corpus-v1")
+    p.add_argument("--path-prefix", type=str, default="")
+    p.add_argument("--dry-run-dir", type=str, default="", help="Write shards locally into a temp dir instead of HF push")
+    p.add_argument("--offline-synth-smoke", action="store_true", help="Offline synthetic smoke test (no HF download)")
+    p.add_argument("--workers", type=int, default=max(2, min(8, os.cpu_count() or 2)))
+    p.add_argument("--batch-commit-size", type=int, default=8)
+    p.add_argument("--seed", type=int, default=42)
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    run_build(parse_args())

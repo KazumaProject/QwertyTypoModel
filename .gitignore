@@ -1,0 +1,20 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Keep local SSD clean: never store built corpus/models in git
+data/
+tmp/
+out/
+outputs/
+models/
+checkpoints/
+*.parquet
+*.pt
+*.onnx
+*.bin
+*.tar.gz
+.DS_Store

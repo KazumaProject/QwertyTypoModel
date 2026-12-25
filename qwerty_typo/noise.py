@@ -1,0 +1,473 @@
+"""Physics-grounded QWERTY noise generator (Sumire layout 2D Gaussian + two-thumb
+transposition bias + cognitive English misspellings) with strict collision guards:
+
+  1. Equivalent-Romaji collision guard: rejects noisy romaji where `romaji_to_kana(noisy) == to_kana(clean)`.
+  2. Context-free real-word collision guard: rejects English/Romaji noises that accidentally
+     land on another high-frequency valid word when no left context is present.
+  3. 100% Edit-Tag Round-Trip guarantee (including automatic 2-pass decomposition).
+
+Zero external dependencies (stdlib only).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from typing import Optional
+
+from .romaji import kana_to_romaji, romaji_to_kana, sample_romaji_profile
+from .vocab import (
+    EDIT_TARGET_SET,
+    KEEP_TAG,
+    MAX_RO_INPUT_LEN,
+    apply_qwerty_tags,
+    classify_edit_type,
+    compute_qwerty_edit_tags,
+    decompose_to_passes,
+)
+
+# Sumire standard 3-row QWERTY physical centers (in key-width units, matching qwerty_layout.xml)
+QWERTY_KEY_COORDS: dict[str, tuple[float, float]] = {
+    # Row 0 (y=0.0): 10 keys
+    "q": (0.0, 0.0), "w": (1.0, 0.0), "e": (2.0, 0.0), "r": (3.0, 0.0), "t": (4.0, 0.0),
+    "y": (5.0, 0.0), "u": (6.0, 0.0), "i": (7.0, 0.0), "o": (8.0, 0.0), "p": (9.0, 0.0),
+    # Row 1 (y=1.0): 9 keys centered (+0.5 offset)
+    "a": (0.5, 1.0), "s": (1.5, 1.0), "d": (2.5, 1.0), "f": (3.5, 1.0), "g": (4.5, 1.0),
+    "h": (5.5, 1.0), "j": (6.5, 1.0), "k": (7.5, 1.0), "l": (8.5, 1.0),
+    # Row 2 (y=2.0): 7 keys centered (+1.5 offset)
+    "z": (1.5, 2.0), "x": (2.5, 2.0), "c": (3.5, 2.0), "v": (4.5, 2.0),
+    "b": (5.5, 2.0), "n": (6.5, 2.0), "m": (7.5, 2.0),
+    # Hyphen/prolonged key (top-right / shifted on mobile QWERTY, near p/o/l)
+    "-": (9.5, 0.4),
+}
+
+LEFT_THUMB_KEYS: frozenset[str] = frozenset("qwertasdfgzxcvb")
+RIGHT_THUMB_KEYS: frozenset[str] = frozenset("yuiophjklnm-")
+
+
+def _build_2d_gaussian_neighbor_table(
+    sigma_x: float = 0.56,
+    sigma_y: float = 0.44,
+    max_dist: float = 1.65,
+) -> dict[str, list[tuple[str, float]]]:
+    """Precompute normalized 2D anisotropic Gaussian confusion probabilities per QWERTY key."""
+    table: dict[str, list[tuple[str, float]]] = {}
+    two_sx2 = 2.0 * sigma_x * sigma_x
+    two_sy2 = 2.0 * sigma_y * sigma_y
+
+    for k1, (x1, y1) in QWERTY_KEY_COORDS.items():
+        if k1 == "-":
+            continue
+        cands: list[tuple[str, float]] = []
+        for k2, (x2, y2) in QWERTY_KEY_COORDS.items():
+            if k1 == k2 or k2 == "-":
+                continue
+            dx = x2 - x1
+            dy = y2 - y1
+            if math.hypot(dx, dy) > max_dist:
+                continue
+            w = math.exp(-(dx * dx) / two_sx2 - (dy * dy) / two_sy2)
+            if w >= 0.01:
+                cands.append((k2, w))
+        total = sum(w for _, w in cands)
+        if total > 0:
+            cands = [(k, w / total) for k, w in sorted(cands, key=lambda kv: -kv[1])]
+        table[k1] = cands
+    # Hyphen confusion (near p/o/l on JP mobile QWERTY)
+    table["-"] = [("p", 0.50), ("l", 0.30), ("o", 0.20)]
+    return table
+
+
+QWERTY_NEIGHBORS: dict[str, list[tuple[str, float]]] = _build_2d_gaussian_neighbor_table()
+
+
+def sample_qwerty_neighbor(ch: str, rng: random.Random) -> Optional[str]:
+    cands = QWERTY_NEIGHBORS.get(ch)
+    if not cands:
+        return None
+    r = rng.random()
+    acc = 0.0
+    for k, p in cands:
+        acc += p
+        if r <= acc:
+            return k
+    return cands[-1][0]
+
+
+# CC0 rule-based English cognitive spelling errors (pattern -> replacement)
+# Covers high-frequency non-keyboard human spelling errors without any CC-BY-SA source.
+_EN_COGNITIVE_RULES: tuple[tuple[str, str], ...] = (
+    ("ie", "ei"),
+    ("ei", "ie"),
+    ("definitely", "definately"),
+    ("separate", "seperate"),
+    ("occurred", "occured"),
+    ("occurrence", "occurence"),
+    ("tomorrow", "tommorow"),
+    ("tomorrow", "tomorow"),
+    ("accommodate", "accomodate"),
+    ("accommodation", "accomodation"),
+    ("necessary", "neccessary"),
+    ("necessary", "necesary"),
+    ("government", "goverment"),
+    ("environment", "enviroment"),
+    ("independent", "independant"),
+    ("recommend", "recomend"),
+    ("successful", "succesful"),
+    ("committee", "commitee"),
+    ("calendar", "calender"),
+    ("until", "untill"),
+    ("truly", "truely"),
+    ("weird", "wierd"),
+    ("their", "thier"),
+    ("friend", "freind"),
+    ("receive", "recieve"),
+    ("believe", "beleive"),
+    ("because", "becuase"),
+    ("because", "becase"),
+    ("probably", "probaly"),
+    ("definitely", "definitly"),
+    ("immediately", "immediatly"),
+    ("unfortunately", "unfortunatly"),
+    ("restaurant", "resturant"),
+    ("business", "buisness"),
+    ("different", "diffrent"),
+    ("interesting", "intresting"),
+    ("experience", "experiance"),
+    ("maintenance", "maintainance"),
+    ("schedule", "scedule"),
+    ("colleague", "collegue"),
+    ("guarantee", "garantee"),
+    ("privilege", "priviledge"),
+    ("rhythm", "rythm"),
+    ("embarrass", "embarass"),
+    ("beginning", "begining"),
+    ("disappear", "dissapear"),
+    ("disappoint", "dissapoint"),
+    ("available", "availible"),
+    ("able", "ible"),
+    ("ible", "able"),
+    ("tion", "sion"),
+    ("ance", "ence"),
+    ("ence", "ance"),
+    ("ph", "f"),
+    ("kn", "n"),
+    ("wr", "r"),
+)
+
+_VOWELS = frozenset("aiueo")
+
+
+def _inject_single_substitution(s: str, rng: random.Random) -> Optional[str]:
+    idxs = [i for i, ch in enumerate(s) if ch in QWERTY_NEIGHBORS]
+    if not idxs:
+        return None
+    pos = rng.choice(idxs)
+    repl = sample_qwerty_neighbor(s[pos], rng)
+    if not repl or repl == s[pos]:
+        return None
+    return s[:pos] + repl + s[pos + 1 :]
+
+
+def _inject_single_transposition(s: str, rng: random.Random) -> Optional[str]:
+    """Two-thumb transposition: cross-hand adjacent pairs weighted 2.5x higher."""
+    if len(s) < 2:
+        return None
+    candidates: list[tuple[int, float]] = []
+    for i in range(len(s) - 1):
+        a, b = s[i], s[i + 1]
+        if a == b or a not in EDIT_TARGET_SET or b not in EDIT_TARGET_SET:
+            continue
+        cross_hand = (a in LEFT_THUMB_KEYS and b in RIGHT_THUMB_KEYS) or (
+            a in RIGHT_THUMB_KEYS and b in LEFT_THUMB_KEYS
+        )
+        candidates.append((i, 2.5 if cross_hand else 1.0))
+    if not candidates:
+        return None
+    total = sum(w for _, w in candidates)
+    r = rng.random() * total
+    acc = 0.0
+    pos = candidates[-1][0]
+    for i, w in candidates:
+        acc += w
+        if r <= acc:
+            pos = i
+            break
+    return s[:pos] + s[pos + 1] + s[pos] + s[pos + 2 :]
+
+
+def _inject_single_omission(
+    s: str,
+    rng: random.Random,
+    is_romaji: bool,
+    allow_trailing: bool = False,
+) -> Optional[str]:
+    """Inject realistic omission: leading, double-letter collapse, Romaji vowel drop, or internal drop."""
+    n = len(s)
+    if n < 3:
+        return None
+
+    # 1) Double-letter collapse (e.g. tomorrow -> tomorow, gakkou -> gakou, konnnichiwa -> konnichiwa)
+    doubles = [i for i in range(n - 1) if s[i] == s[i + 1]]
+    if doubles and rng.random() < 0.35:
+        pos = rng.choice(doubles)
+        return s[:pos] + s[pos + 1 :]
+
+    # 2) Leading omission (<BOS> + $APPEND_* training signal)
+    if n >= 4 and rng.random() < 0.16:
+        return s[1:]
+
+    # 3) Romaji vowel drop (very common QWERTY romaji slip: arigatou -> arigtou)
+    if is_romaji and rng.random() < 0.40:
+        vowel_idxs = [i for i in range(1, n - (0 if allow_trailing else 1)) if s[i] in _VOWELS]
+        if vowel_idxs:
+            pos = rng.choice(vowel_idxs)
+            return s[:pos] + s[pos + 1 :]
+
+    # 4) Internal (or guarded trailing) omission
+    hi = n - 1 if allow_trailing else n - 2
+    if hi < 1:
+        return None
+    pos = rng.randint(1, hi)
+    return s[:pos] + s[pos + 1 :]
+
+
+def _inject_single_insertion(s: str, rng: random.Random) -> Optional[str]:
+    """Inject either bounce double-tap (45%) or adjacent-key graze insertion (55%)."""
+    n = len(s)
+    if n < 2:
+        return None
+    pos = rng.randint(0, n - 1)
+    ch = s[pos]
+    if rng.random() < 0.45:
+        # Bounce double-tap
+        ins = ch
+    else:
+        # Neighbor graze
+        ins = sample_qwerty_neighbor(ch, rng)
+        if not ins:
+            ins = ch
+    # Insert right before or after pos
+    if rng.random() < 0.5:
+        return s[:pos] + ins + s[pos:]
+    return s[: pos + 1] + ins + s[pos + 1 :]
+
+
+def _inject_en_cognitive(word: str, rng: random.Random) -> Optional[str]:
+    """Inject realistic cognitive spelling error or apostrophe drop in English."""
+    # Apostrophe omission (don't -> dont, i'm -> im, you're -> youre)
+    if "'" in word and rng.random() < 0.70:
+        cand = word.replace("'", "")
+        if cand != word:
+            return cand
+
+    # Exact or substring rule matches
+    matches: list[str] = []
+    for pat, repl in _EN_COGNITIVE_RULES:
+        if pat == word:
+            matches.append(repl)
+        elif len(pat) <= 4 and pat in word and len(word) >= 5:
+            idx = word.find(pat)
+            cand = word[:idx] + repl + word[idx + len(pat) :]
+            if cand != word:
+                matches.append(cand)
+    if matches:
+        return rng.choice(matches)
+
+    # Double consonant add/drop (occurred -> occured, until -> untill)
+    for i in range(1, len(word) - 1):
+        if word[i] == word[i + 1] and word[i] not in _VOWELS:
+            return word[:i] + word[i + 1 :]
+    consonants = [i for i in range(1, len(word) - 1) if word[i] in "lmnprstc" and word[i - 1] != word[i] and word[i + 1] != word[i]]
+    if consonants:
+        pos = rng.choice(consonants)
+        return word[:pos] + word[pos] + word[pos:]
+    return None
+
+
+@dataclass(frozen=True)
+class NoisySample:
+    src: str
+    tgt: str
+    tags: list[str]
+    category: str
+    left_ctx: str = ""
+    mode: str = "en"  # "en" or "ro"
+
+
+def generate_en_sample(
+    word: str,
+    left_ctx: str,
+    rng: random.Random,
+    high_freq_en_words: frozenset[str],
+    en_prefix_set: frozenset[str],
+    is_guard: bool = False,
+    context_dropout_prob: float = 0.35,
+    max_retries: int = 6,
+) -> list[NoisySample]:
+    """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid English training sample(s)."""
+    eff_ctx = "" if (not left_ctx or rng.random() < context_dropout_prob) else left_ctx
+
+    # Guard words are mostly Clean ($KEEP) to protect proper nouns/brands/abbreviations
+    if is_guard:
+        if rng.random() < 0.85 or len(word) < 3:
+            return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean_guard", eff_ctx, "en")]
+
+    # Choose category according to Rev 3 target mix
+    r = rng.random()
+    if r < 0.22:
+        return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+    if r < 0.31:
+        # Clean Prefix (mid-typing protection): take a strict prefix of length 2..len-1
+        if len(word) >= 4:
+            cut = rng.randint(2, len(word) - 1)
+            pref = word[:cut]
+            return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", eff_ctx, "en")]
+        return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+
+    # Noisy categories (remaining 69%)
+    allow_trailing_omit = len(word) >= 6 and word[:-1] not in en_prefix_set
+    for _ in range(max_retries):
+        nr = rng.random()
+        if nr < 0.33:
+            noisy = _inject_single_substitution(word, rng)
+            cat_hint = "sub_2d"
+        elif nr < 0.52:
+            noisy = _inject_single_transposition(word, rng)
+            cat_hint = "swap"
+        elif nr < 0.70:
+            noisy = _inject_single_omission(word, rng, is_romaji=False, allow_trailing=allow_trailing_omit)
+            cat_hint = "omit"
+        elif nr < 0.82:
+            noisy = _inject_single_insertion(word, rng)
+            cat_hint = "ins"
+        elif nr < 0.94:
+            noisy = _inject_en_cognitive(word, rng)
+            cat_hint = "cognitive"
+        else:
+            # Multi-edit (2 errors) on longer words
+            if len(word) >= 6:
+                mid = _inject_single_substitution(word, rng) or _inject_single_omission(word, rng, is_romaji=False)
+                noisy = _inject_single_omission(mid, rng, is_romaji=False) if mid else None
+                cat_hint = "multi"
+            else:
+                noisy = _inject_single_substitution(word, rng)
+                cat_hint = "sub_2d"
+
+        if not noisy or noisy == word or len(noisy) < 2:
+            continue
+        # Rule B (Context-free real-word collision guard):
+        # When left_ctx is empty, reject noisy strings that collide with another high-freq valid English word
+        # (unless it's a known contraction apostrophe drop like dont -> don't, which is handled separately).
+        if not eff_ctx and noisy in high_freq_en_words and not ("'" in word and word.replace("'", "") == noisy):
+            continue
+        # Guard against creating a noisy string that equals a common mid-typing prefix of many words when trailing omit
+        if len(noisy) < len(word) and word.startswith(noisy) and noisy in en_prefix_set:
+            continue
+
+        passes = decompose_to_passes(noisy, word, max_passes=2)
+        if not passes:
+            continue
+        out: list[NoisySample] = []
+        for step_src, step_tgt, step_tags in passes:
+            out.append(
+                NoisySample(
+                    src=step_src,
+                    tgt=step_tgt,
+                    tags=step_tags,
+                    category=cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
+                    left_ctx=eff_ctx,
+                    mode="en",
+                )
+            )
+        return out
+
+    # Fallback to clean if retries exhausted
+    return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+
+
+def generate_ro_sample(
+    kana: str,
+    rng: random.Random,
+    high_freq_kana_words: frozenset[str],
+    is_guard: bool = False,
+    max_retries: int = 6,
+) -> list[NoisySample]:
+    """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid Romaji training sample(s)."""
+    profile = sample_romaji_profile(rng)
+    clean_ro = kana_to_romaji(kana, profile=profile, rng=rng)
+    if not clean_ro or len(clean_ro) > MAX_RO_INPUT_LEN or len(clean_ro) < 3:
+        return []
+    # Sanity check all target chars are supported
+    if any(ch not in EDIT_TARGET_SET for ch in clean_ro):
+        return []
+
+    if is_guard and rng.random() < 0.85:
+        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean_guard", "", "ro")]
+
+    r = rng.random()
+    if r < 0.22:
+        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean", "", "ro")]
+    if r < 0.32:
+        # Clean Prefix (mid-typing protection, including unfinished consonant tails like `arigat`, `konn`)
+        if len(clean_ro) >= 5:
+            cut = rng.randint(3, len(clean_ro) - 1)
+            pref = clean_ro[:cut]
+            return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", "", "ro")]
+        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean", "", "ro")]
+
+    for _ in range(max_retries):
+        nr = rng.random()
+        if nr < 0.36:
+            noisy = _inject_single_substitution(clean_ro, rng)
+            cat_hint = "sub_2d"
+        elif nr < 0.56:
+            noisy = _inject_single_transposition(clean_ro, rng)
+            cat_hint = "swap"
+        elif nr < 0.77:
+            noisy = _inject_single_omission(clean_ro, rng, is_romaji=True, allow_trailing=False)
+            cat_hint = "omit"
+        elif nr < 0.91:
+            noisy = _inject_single_insertion(clean_ro, rng)
+            cat_hint = "ins"
+        else:
+            if len(clean_ro) >= 10:
+                mid = _inject_single_substitution(clean_ro, rng) or _inject_single_omission(clean_ro, rng, is_romaji=True)
+                noisy = _inject_single_omission(mid, rng, is_romaji=True) if mid else None
+                cat_hint = "multi"
+            else:
+                noisy = _inject_single_substitution(clean_ro, rng)
+                cat_hint = "sub_2d"
+
+        if not noisy or noisy == clean_ro or len(noisy) < 3 or len(noisy) > MAX_RO_INPUT_LEN:
+            continue
+
+        # Rule A (Equivalent-Romaji collision guard):
+        # Never train `watasi -> watashi` or `konnichiwa -> konnnichiwa`!
+        noisy_kana = romaji_to_kana(noisy)
+        if noisy_kana == kana:
+            continue
+
+        # Rule B (Short standalone real-word collision guard):
+        if len(kana) <= 4 and noisy_kana in high_freq_kana_words:
+            continue
+
+        passes = decompose_to_passes(noisy, clean_ro, max_passes=2)
+        if not passes:
+            continue
+        out: list[NoisySample] = []
+        for step_src, step_tgt, step_tags in passes:
+            out.append(
+                NoisySample(
+                    src=step_src,
+                    tgt=step_tgt,
+                    tags=step_tags,
+                    category=cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
+                    left_ctx="",
+                    mode="ro",
+                )
+            )
+        return out
+
+    return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean", "", "ro")]
