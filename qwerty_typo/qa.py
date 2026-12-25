@@ -29,6 +29,7 @@ from typing import Any, Iterable
 from .gold_benchmark import build_gold_en_300, build_gold_ro_300
 from .leak_guard import EvalLeakGuard, build_eval_leak_guard
 from .noise import (
+    build_en_prefix_and_ambiguity_sets,
     generate_en_sample,
     generate_ro_sample,
     is_en_real_word_overcorrection,
@@ -343,9 +344,7 @@ def run_qa_audit_on_iterables(
 
     # --- Gate 4: Dynamic Noise, Round-Trip & Strict Real-Word Over-Correction Audit ---
     high_freq_en = clean_en_vocab
-    en_prefix_set = frozenset(
-        w[:k] for w, _ in en_word_counts.most_common(30_000) for k in range(3, min(len(w), 8))
-    )
+    en_prefix_set, ambig_ctx_free_typos = build_en_prefix_and_ambiguity_sets(en_word_counts, top_k=30_000)
     high_freq_kana = frozenset(high_freq_kana_list)
     ja_valid_words = load_ja_common_words() | high_freq_kana
 
@@ -372,6 +371,7 @@ def run_qa_audit_on_iterables(
             en_prefix_set=en_prefix_set,
             is_guard=bool(row.get("is_guard", False)),
             leak_guard=leak_guard,
+            ambig_ctx_free_typos=ambig_ctx_free_typos,
         )
         for sp in samples:
             en_cat_counts[sp.category] += 1
@@ -487,6 +487,7 @@ def run_qa_audit_on_iterables(
                 en_prefix_set=en_prefix_set,
                 is_guard=bool(r.get("is_guard", False)),
                 leak_guard=leak_guard,
+                ambig_ctx_free_typos=ambig_ctx_free_typos,
             ):
                 en_gen_checked += 1
                 if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
@@ -498,14 +499,31 @@ def run_qa_audit_on_iterables(
                     gen_en_eval_overlap += 1
 
     en_total_grp = len(en_groups)
-    en_conflict_grp = sum(1 for cnt in en_groups.values() if len(cnt) > 1)
-    en_ambig_grp = sum(
-        1 for (_, src), cnt in en_groups.items()
-        if len(cnt) > 1 and src in cnt and any(t != src for t in cnt)
-    )
-    en_max_tgts = max((len(cnt) for cnt in en_groups.values()), default=0)
+    en_conflict_items = [(k, cnt) for k, cnt in en_groups.items() if len(cnt) > 1]
+    en_conflict_grp = len(en_conflict_items)
+    en_ambig_items = [
+        (k, cnt) for k, cnt in en_conflict_items
+        if k[1] in cnt and any(t != k[1] for t in cnt)
+    ]
+    en_ambig_grp = len(en_ambig_items)
+    en_max_tgts = max((len(cnt) for _, cnt in en_conflict_items), default=(1 if en_total_grp else 0))
     en_conflict_rate = en_conflict_grp / max(1, en_total_grp)
     en_ambig_rate = en_ambig_grp / max(1, en_total_grp)
+
+    # Save structured conflict diagnostics directly in report so every run is 100% inspectable!
+    en_conf_by_ctx: Counter[str] = Counter()
+    en_conf_by_ntgt: Counter[int] = Counter()
+    for (ctx, _), cnt in en_conflict_items:
+        en_conf_by_ctx["empty" if not ctx else ("1_word" if "_" not in ctx else "2+_words")] += 1
+        en_conf_by_ntgt[len(cnt)] += 1
+    en_top_conflicts = [
+        {"ctx": ctx, "src": src, "targets": dict(cnt)}
+        for (ctx, src), cnt in sorted(en_conflict_items, key=lambda x: (-len(x[1]), -sum(x[1].values())))[:15]
+    ]
+    en_top_ambigs = [
+        {"ctx": ctx, "src": src, "targets": dict(cnt)}
+        for (ctx, src), cnt in en_ambig_items[:15]
+    ]
     en_groups.clear()
 
     ro_groups: dict[str, Counter[str]] = defaultdict(Counter)
@@ -615,6 +633,13 @@ def run_qa_audit_on_iterables(
         "en_clean_vs_noisy_ambiguous": en_ambig_grp,
         "en_ambig_rate": round(en_ambig_rate, 6),
         "en_max_targets_per_input": en_max_tgts,
+        "en_conflict_diagnostics": {
+            "ambig_ctx_free_set_size": len(ambig_ctx_free_typos),
+            "by_context": dict(en_conf_by_ctx),
+            "by_num_targets": dict(sorted(en_conf_by_ntgt.items())),
+            "top_conflicts": en_top_conflicts,
+            "top_ambiguous": en_top_ambigs,
+        },
         "ro_unique_inputs": ro_total_grp,
         "ro_true_kana_conflict_groups": ro_true_conflict_grp,
         "ro_true_kana_conflict_rate": round(ro_true_conflict_rate, 6),

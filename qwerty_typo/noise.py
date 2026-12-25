@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import math
 import random
+from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 
 from .resources import (
     UNAMBIGUOUS_CONTRACTION_DROPS,
@@ -87,6 +88,58 @@ def _build_2d_gaussian_neighbor_table(
 
 
 QWERTY_NEIGHBORS: dict[str, list[tuple[str, float]]] = _build_2d_gaussian_neighbor_table()
+
+
+def build_en_prefix_and_ambiguity_sets(
+    words_or_counts: Counter[str] | Iterable[str],
+    top_k: int = 30_000,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Build two fast O(1) English guard sets from the top-`top_k` English words (~0.2s):
+
+      1. `en_prefix_set`: ALL full-length prefixes `w[:k]` for `3 <= k < len(w)` (eliminates
+         long-prefix collisions like `hopefull`/`officiall`/`populat`/`emotiona`).
+      2. `ambig_ctx_free_typos`: all non-word strings of length 3..7 reachable via 1-edit
+         (omit / 2D-sub / swap) from >= 2 distinct top English words (`dae`, `shae`, `lst`,
+         `ight`, `eay`, `fae`, `wae`, `rie`, ...). When `generate_en_sample` encounters one
+         of these under context dropout, it preserves `left_ctx` (treating it as contextual
+         multi-target) or retries if truly sentence-start!
+    """
+    if isinstance(words_or_counts, Counter):
+        top_words = [w for w, _ in words_or_counts.most_common(top_k)]
+    else:
+        top_words = list(words_or_counts)[:top_k]
+
+    en_prefix_set = frozenset(w[:k] for w in top_words for k in range(3, len(w)))
+
+    typo_owner: dict[str, str] = {}
+    ambig: set[str] = set()
+
+    def _mark(cand: str, owner: str) -> None:
+        if cand in ambig:
+            return
+        prev = typo_owner.get(cand)
+        if prev is None:
+            typo_owner[cand] = owner
+        elif prev != owner:
+            ambig.add(cand)
+
+    for w in top_words:
+        lw = len(w)
+        if lw < 3 or lw > 7:
+            continue
+        if lw >= 4:
+            for i in range(lw - 1):
+                _mark(w[:i] + w[i + 1 :], w)
+        if lw <= 6:
+            for i, ch in enumerate(w):
+                for nb, _ in QWERTY_NEIGHBORS.get(ch, ()):
+                    _mark(w[:i] + nb + w[i + 1 :], w)
+            for i in range(lw - 1):
+                if w[i] != w[i + 1]:
+                    _mark(w[:i] + w[i + 1] + w[i] + w[i + 2 :], w)
+
+    typo_owner.clear()
+    return en_prefix_set, frozenset(ambig)
 
 
 def sample_qwerty_neighbor(ch: str, rng: random.Random) -> Optional[str]:
@@ -333,8 +386,10 @@ def _inject_single_omission(
         return s[:pos] + s[pos + 1 :]
 
     # 2) Leading omission (<BOS> + $APPEND_* training signal)
+    # For English require n >= 6 so 5-letter `_ight`/`_ound`/`_ouse` words don't collapse into 7-way collisions!
     # For Romaji, avoid dropping polite prefix `o` (e.g. `otameshikudasai -> tameshikudasai` which is valid!)
-    if n >= 5 and rng.random() < 0.16:
+    min_lead_len = 5 if is_romaji else 6
+    if n >= min_lead_len and rng.random() < 0.16:
         if not (is_romaji and s[0] == "o"):
             return s[1:]
 
@@ -432,15 +487,21 @@ def generate_en_sample(
     en_prefix_set: frozenset[str],
     is_guard: bool = False,
     context_dropout_prob: float = 0.35,
-    max_retries: int = 6,
+    max_retries: int = 8,
     leak_guard: Optional["EvalLeakGuard"] = None,
+    ambig_ctx_free_typos: Optional[frozenset[str]] = None,
 ) -> list[NoisySample]:
     """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid English training sample(s).
 
-    When `leak_guard` is provided, strictly enforces ZERO overlap with held-out Gold/Val eval triples
-    BOTH before and AFTER context dropout (`context_dropout_prob`).
+    Guards enforced:
+      - Zero real-word over-correction (`is_en_real_word_overcorrection`)
+      - Zero eval leak before & after context dropout (`leak_guard`)
+      - Adaptive context dropout + `ambig_ctx_free_typos`: short/colliding typos (`dae`, `lst`,
+        `shae`, `eay`) keep `left_ctx` when available (contextual multi-target disambiguation)
+        and retry for an unambiguous edit when truly sentence-start (`left_ctx == ""`).
     """
-    eff_ctx = "" if (not left_ctx or rng.random() < context_dropout_prob) else left_ctx
+    eff_drop_p = min(context_dropout_prob, 0.15) if len(word) <= 5 else context_dropout_prob
+    eff_ctx = "" if (not left_ctx or rng.random() < eff_drop_p) else left_ctx
     # Post-dropout eval protection: NEVER drop a valid left_ctx to "" if ("", word) is held out in Gold/Val!
     if leak_guard is not None and not eff_ctx and left_ctx and leak_guard.is_en_word_empty_ctx_blocked(word):
         eff_ctx = left_ctx
@@ -464,12 +525,14 @@ def generate_en_sample(
     if r < 0.22:
         return _safe_clean(word, "clean")
     if r < 0.31:
-        # Clean Prefix (mid-typing protection): strictly len >= 3 so 2-char prefixes (`fo`, `fi`, `ta`)
-        # never collide with 2-char transpositions (`of -> fo`, `if -> fi`, `at -> ta`)!
+        # Clean Prefix (mid-typing protection): strictly len >= 3 and NEVER emit a contraction drop
+        # (`canteen[:4] == "cant"`, `whose[:4] == "whos"`) that collides with `cant -> can't` / `whos -> who's`!
         if len(word) >= 5:
             for _ in range(max_retries):
                 cut = rng.randint(3, len(word) - 1)
                 pref = word[:cut]
+                if pref in UNAMBIGUOUS_CONTRACTION_DROPS:
+                    continue
                 use_ctx = eff_ctx
                 if leak_guard is not None and leak_guard.is_en_sample_leaked(use_ctx, pref, pref):
                     if not use_ctx and left_ctx and not leak_guard.is_en_sample_leaked(left_ctx, pref, pref):
@@ -523,37 +586,43 @@ def generate_en_sample(
 
         if not noisy or noisy == word or len(noisy) < 3:
             continue
-        # Rule B (Strict Zero-Exception Real-Word Over-Correction & Short-Prefix collision guard):
-        # 1) ALWAYS reject noisy strings colliding with ANY valid English word regardless of context length
-        #    (`it_is quiet -> quite`, `it_is quite -> quiet`, `i_like cars -> cats` are ALL FORBIDDEN!).
-        #    Only non-word typos & unambiguous non-word contractions (`dont -> don't`) are allowed.
-        # 2) Reject short (<=5 char anywhere, <=6 char in weak ctx) noisy strings colliding with Clean Prefixes
-        #    (`chees`, `clos`, `cra`, `swe`, `fas`, `appr`, `comple`), and NEVER allow trailing omissions.
+        # Rule B (Pure Zero-Exception Real-Word & Full-Length Clean-Prefix Guard):
+        # 1) ALWAYS reject noisy strings colliding with ANY valid English word in `high_freq_en_words`.
+        # 2) Reject ANY noisy string colliding with `en_prefix_set` (full-length prefixes `hopefull`,
+        #    `populat`, `emotiona`, `chees`, `clos`, `comple` — except `teh`/`helo`) and trailing omissions.
         is_unambiguous_contraction = (
             "'" in word
             and word.replace("'", "") == noisy
             and noisy in UNAMBIGUOUS_CONTRACTION_DROPS
         )
-        weak_ctx = (not eff_ctx) or ("_" not in eff_ctx)
         if is_en_real_word_overcorrection(eff_ctx, noisy, word, high_freq_en_words):
             continue
         if not is_unambiguous_contraction:
             if len(noisy) < len(word) and word.startswith(noisy):
                 continue
             if noisy not in ("teh", "helo") and noisy in en_prefix_set:
-                if len(noisy) <= 5 or (weak_ctx and len(noisy) <= 6):
-                    continue
+                continue
+
+        # Rule C (Context-Aware Multi-Target Disambiguation):
+        # If `noisy` collides across >= 2 common English words in empty context (`dae`, `lst`, `shae`, `eay`),
+        # keep `left_ctx` when available (contextual disambiguation); retry if truly sentence-start!
+        use_ctx = eff_ctx
+        if not use_ctx and ambig_ctx_free_typos and noisy in ambig_ctx_free_typos and not is_unambiguous_contraction:
+            if left_ctx:
+                use_ctx = left_ctx
+            else:
+                continue
 
         passes = decompose_to_passes(noisy, word, max_passes=2)
         if not passes:
             continue
         if any(
-            is_en_real_word_overcorrection(eff_ctx, step_src, step_tgt, high_freq_en_words)
+            is_en_real_word_overcorrection(use_ctx, step_src, step_tgt, high_freq_en_words)
             for step_src, step_tgt, _ in passes
         ):
             continue
         if leak_guard is not None and any(
-            leak_guard.is_en_sample_leaked(eff_ctx, step_src, step_tgt) for step_src, step_tgt, _ in passes
+            leak_guard.is_en_sample_leaked(use_ctx, step_src, step_tgt) for step_src, step_tgt, _ in passes
         ):
             continue
         out: list[NoisySample] = []
@@ -564,7 +633,7 @@ def generate_en_sample(
                     tgt=step_tgt,
                     tags=step_tags,
                     category=cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
-                    left_ctx=eff_ctx,
+                    left_ctx=use_ctx,
                     mode="en",
                 )
             )

@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
 from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
 from qwerty_typo.noise import (
+    build_en_prefix_and_ambiguity_sets,
     generate_en_sample,
     generate_ro_sample,
     is_en_real_word_overcorrection,
@@ -323,6 +324,29 @@ def main() -> None:
             if sp.src != sp.tgt:
                 assert not is_ro_real_word_overcorrection("わたしはかく", nk, ja_words), f"RO over-correction: {sp}"
     print("[10] Strict Zero-Exception Over-Correction Guard (it_is quiet<->quite, cars->cats, watasihakau->watasihakaku): PASSED")
+
+    # [11] Context-Aware Multi-Target Ambiguity Guard & Clean-Prefix Protection
+    sample_en_lex = [
+        "date", "dame", "dare", "dale", "last", "list", "lost", "light", "right", "might", "night",
+        "shape", "share", "shade", "shame", "hopeful", "hopefully", "popular", "population",
+        "canteen", "whose", "official", "officially",
+    ]
+    pref_s, ambig_s = build_en_prefix_and_ambiguity_sets(sample_en_lex)
+    for must_ambig in ("dae", "lst", "shae", "ight"):
+        assert must_ambig in ambig_s, f"Missing expected ambiguous ctx-free typo: {must_ambig}"
+    for must_pref in ("hopefull", "officiall", "populat"):
+        assert must_pref in pref_s, f"Missing full-length prefix: {must_pref}"
+    for _ in range(1_000):
+        for sp in generate_en_sample("date", "save_the", rng, clean_vocab, pref_s, ambig_ctx_free_typos=ambig_s):
+            if sp.src == "dae":
+                assert sp.left_ctx == "save_the", f"Ambiguous typo dae dropped left_ctx!: {sp}"
+        for sp in generate_en_sample("light", "", rng, clean_vocab, pref_s, ambig_ctx_free_typos=ambig_s):
+            assert sp.src != "ight", f"5-letter leading omit ight emitted in empty ctx!: {sp}"
+        for sp in generate_en_sample("canteen", "", rng, clean_vocab, pref_s, ambig_ctx_free_typos=ambig_s):
+            assert sp.src != "cant", f"clean_prefix emitted contraction drop cant!: {sp}"
+        for sp in generate_en_sample("whose", "", rng, clean_vocab, pref_s, ambig_ctx_free_typos=ambig_s):
+            assert sp.src != "whos", f"clean_prefix emitted contraction drop whos!: {sp}"
+    print("[11] Context-Aware Multi-Target Ambiguity & Full-Length Prefix Guard: PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 
