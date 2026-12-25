@@ -1,9 +1,12 @@
-"""Strict zero-leak deduplication guard against all evaluation benchmarks
-(Gold 600 incl. all 224 empty-ctx EN + 25 clean_prefix RO, Fixed Val, External real-typo benchmarks, AJIMEE / Anthy).
+"""Strict input-level zero-leak guard against all evaluation benchmarks
+(Gold 600 incl. all 225 empty-ctx EN + 25 clean_prefix RO, Fixed Val, External real-typo benchmarks, AJIMEE / Anthy).
 
 Enforces BOTH:
   1. Clean corpus-level leak blocking (`is_en_leaked`, `is_ro_leaked`)
-  2. Runtime dynamic-noise & post-context-dropout sample blocking (`is_en_sample_leaked`, `is_ro_sample_leaked`)
+  2. Strict INPUT-LEVEL runtime dynamic-noise & post-context-dropout blocking (`is_en_sample_leaked`, `is_ro_sample_leaked`):
+     - Blocks ANY target `tgt` for a held-out evaluation input `(ctx, src)` (e.g. `workd -> word` is blocked just like `workd -> world`; `wtashi -> atashi` is blocked just like `wtashi -> watashi`!)
+     - Blocks held-out empty-ctx noisy EN typos (`workd`, `helko`, ...) under ANY context and ANY target!
+     - Blocks ALL 300 Gold RO inputs (incl. ALL 25 `clean_prefix` like `arigat -> anything`) and Val RO kana inputs!
 
 Zero external dependencies (stdlib only).
 """
@@ -69,7 +72,7 @@ class LeakAuditSummary:
 
 
 class EvalLeakGuard:
-    """Exact + N-gram + Runtime Generated-Sample overlap blocker ensuring 0.000% contamination."""
+    """Exact + N-gram + Input-Level Runtime Generated-Sample blocker ensuring 0.000% contamination."""
 
     def __init__(self, en_ngram_n: int = 5, ja_ngram_n: int = 12) -> None:
         self.en_ngram_n = en_ngram_n
@@ -77,11 +80,18 @@ class EvalLeakGuard:
         self._en_exact: set[bytes] = set()
         self._en_empty_ctx_exact: set[bytes] = set()
         self._en_ngrams: set[bytes] = set()
+        # Input-level isolation: blocks ANY target `tgt` for held-out `(ctx, src)` inputs!
+        self._en_eval_inputs: set[bytes] = set()
+        # Global typo-input isolation: blocks empty-ctx noisy Gold EN `src` (`workd`, `helko`, ...) under ANY ctx/tgt!
+        self._en_empty_ctx_noisy_srcs: set[bytes] = set()
         self._en_eval_triples: set[bytes] = set()
+
         self._ro_exact: set[bytes] = set()
         self._ro_ngrams: set[bytes] = set()
+        # Input-level isolation: blocks ANY target `tgt` for held-out RO input `src` (`wtashi -> atashi`, `arigat -> arigato`)!
+        self._ro_eval_srcs: set[bytes] = set()
+        self._ro_eval_tgts: set[bytes] = set()
         self._ro_eval_pairs: set[bytes] = set()
-        self._ro_eval_clean_srcs: set[str] = set()
         self.summary = LeakAuditSummary()
 
     def register_en_eval_texts(self, texts: Iterable[str]) -> int:
@@ -97,13 +107,15 @@ class EvalLeakGuard:
         return added
 
     def register_en_eval_pairs(self, pairs: Iterable[tuple[str, str]]) -> int:
-        """Register `(left_ctx, word)` eval pairs (INCLUDING empty left_ctx!)."""
+        """Register `(left_ctx, word)` eval pairs (INCLUDING empty left_ctx!) with input-level isolation."""
         added = 0
         for left_ctx, word in pairs:
             ctx_sp = _norm_ctx(left_ctx)
             w = word.strip().lower()
             if not w:
                 continue
+            self._en_eval_inputs.add(_sha16(f"{ctx_sp}\t{w}"))
+            self._en_eval_triples.add(_sha16(f"{ctx_sp}\t{w}\t{w}"))
             if not ctx_sp:
                 self._en_empty_ctx_exact.add(_sha16(w))
             else:
@@ -111,13 +123,16 @@ class EvalLeakGuard:
                 self._en_exact.add(_sha16(full))
                 for ng in _en_ngrams(full, self.en_ngram_n):
                     self._en_ngrams.add(_sha16(ng))
-            # Also register identity triple `(ctx, w, w)` so dynamic clean generation never reproduces Val/Gold
-            self._en_eval_triples.add(_sha16(f"{ctx_sp}\t{w}\t{w}"))
             added += 1
         return added
 
     def register_en_eval_triples(self, triples: Iterable[tuple[str, str, str]]) -> int:
-        """Register exact `(left_ctx, src, tgt)` eval triples (ALL 300 Gold EN incl. 224 empty-ctx & prefixes!)."""
+        """Register `(left_ctx, src, tgt)` eval triples with strict INPUT-LEVEL isolation.
+
+        Blocks BOTH:
+          - `(ctx, src)` -> ANY `tgt` (e.g. `("", "workd") -> "word"` is blocked!)
+          - empty-ctx noisy `src` (`ctx == ""` and `src != tgt`) under ANY `ctx` and ANY `tgt`!
+        """
         added = 0
         for left_ctx, src, tgt in triples:
             ctx_sp = _norm_ctx(left_ctx)
@@ -125,15 +140,21 @@ class EvalLeakGuard:
             t = tgt.strip().lower()
             if not s or not t:
                 continue
+            self._en_eval_inputs.add(_sha16(f"{ctx_sp}\t{s}"))
             self._en_eval_triples.add(_sha16(f"{ctx_sp}\t{s}\t{t}"))
             if not ctx_sp:
                 self._en_empty_ctx_exact.add(_sha16(t))
-                if s == t:
-                    self._en_empty_ctx_exact.add(_sha16(s))
+                self._en_empty_ctx_exact.add(_sha16(s))
+                if s != t:
+                    self._en_empty_ctx_noisy_srcs.add(_sha16(s))
             else:
-                full = f"{ctx_sp} {t}"
-                self._en_exact.add(_sha16(full))
-                for ng in _en_ngrams(full, self.en_ngram_n):
+                full_t = f"{ctx_sp} {t}"
+                full_s = f"{ctx_sp} {s}"
+                self._en_exact.add(_sha16(full_t))
+                self._en_exact.add(_sha16(full_s))
+                for ng in _en_ngrams(full_t, self.en_ngram_n):
+                    self._en_ngrams.add(_sha16(ng))
+                for ng in _en_ngrams(full_s, self.en_ngram_n):
                     self._en_ngrams.add(_sha16(ng))
             added += 1
         return added
@@ -151,21 +172,29 @@ class EvalLeakGuard:
         return added
 
     def register_ro_eval_pairs(self, pairs: Iterable[tuple[str, str]]) -> int:
-        """Register exact `(src_romaji, tgt_romaji)` eval pairs (ALL 300 Gold RO incl. ALL 25 clean_prefix!)."""
+        """Register `(src_romaji, tgt_romaji)` eval pairs with strict INPUT-LEVEL isolation.
+
+        Blocks ANY `tgt` for every registered eval input `src` (e.g. `wtashi -> atashi` and
+        `arigat -> arigato` are BOTH blocked, not just exact `(src, tgt)` pairs!).
+        """
         added = 0
         for src, tgt in pairs:
             s = src.strip().lower()
             t = tgt.strip().lower()
             if not s or not t:
                 continue
+            self._ro_eval_srcs.add(_sha16(s))
+            self._ro_eval_tgts.add(_sha16(t))
             self._ro_eval_pairs.add(_sha16(f"{s}\t{t}"))
-            if s == t:
-                self._ro_eval_clean_srcs.add(s)
-            # Also register kana form of target (including pure-kana prefixes like `konni -> こんに`)
             tgt_kana = romaji_to_kana(t)
             if tgt_kana:
                 self._ro_exact.add(_sha16(tgt_kana))
                 for ng in _ja_char_ngrams(tgt_kana, self.ja_ngram_n):
+                    self._ro_ngrams.add(_sha16(ng))
+            src_kana = romaji_to_kana(s)
+            if src_kana and s == t:
+                self._ro_exact.add(_sha16(src_kana))
+                for ng in _ja_char_ngrams(src_kana, self.ja_ngram_n):
                     self._ro_ngrams.add(_sha16(ng))
             added += 1
         return added
@@ -179,6 +208,9 @@ class EvalLeakGuard:
         self.summary.checked_en += 1
         ctx_sp = _norm_ctx(left_ctx)
         w = word.strip().lower()
+        if _sha16(f"{ctx_sp}\t{w}") in self._en_eval_inputs:
+            self.summary.blocked_en_exact += 1
+            return True
         if not ctx_sp:
             if _sha16(w) in self._en_empty_ctx_exact:
                 self.summary.blocked_en_exact += 1
@@ -195,23 +227,30 @@ class EvalLeakGuard:
         return False
 
     def is_en_sample_leaked(self, left_ctx: str, src: str, tgt: str) -> bool:
-        """Check a dynamically generated (post-context-dropout) EN sample `(eff_ctx, src, tgt)`."""
+        """Strict INPUT-LEVEL + TARGET-LEVEL check on a dynamically generated EN sample `(eff_ctx, src, tgt)`."""
         self.summary.checked_en_samples += 1
         ctx_sp = _norm_ctx(left_ctx)
         s = src.strip().lower()
         t = tgt.strip().lower()
+        # 1. Input-level isolation: `(ctx, src)` -> ANY `tgt` is strictly forbidden!
+        if _sha16(f"{ctx_sp}\t{s}") in self._en_eval_inputs:
+            self.summary.blocked_en_samples += 1
+            return True
+        # 2. Global typo-input isolation: empty-ctx held-out Gold EN noisy `src` (`workd`) is forbidden under ANY ctx/tgt!
+        if _sha16(s) in self._en_empty_ctx_noisy_srcs:
+            self.summary.blocked_en_samples += 1
+            return True
+        # 3. Exact triple guard
         if _sha16(f"{ctx_sp}\t{s}\t{t}") in self._en_eval_triples:
             self.summary.blocked_en_samples += 1
             return True
-        # Strictly forbid ANY empty-ctx sample (clean, prefix, or noisy) whose target OR clean src
-        # is a held-out empty-ctx Gold/Val EN target!
+        # 4. Empty-context isolation (prevents post-dropout contamination for both src and tgt)
         if not ctx_sp:
-            if _sha16(t) in self._en_empty_ctx_exact or (s == t and _sha16(s) in self._en_empty_ctx_exact):
+            if _sha16(t) in self._en_empty_ctx_exact or _sha16(s) in self._en_empty_ctx_exact:
                 self.summary.blocked_en_samples += 1
                 return True
         else:
-            full = f"{ctx_sp} {t}"
-            if _sha16(full) in self._en_exact:
+            if _sha16(f"{ctx_sp} {t}") in self._en_exact or _sha16(f"{ctx_sp} {s}") in self._en_exact:
                 self.summary.blocked_en_samples += 1
                 return True
         return False
@@ -229,14 +268,22 @@ class EvalLeakGuard:
         return False
 
     def is_ro_sample_leaked(self, src: str, tgt: str) -> bool:
-        """Check a dynamically generated RO sample `(src_romaji, tgt_romaji)` incl. clean_prefix & typos."""
+        """Strict INPUT-LEVEL + TARGET-LEVEL check on a dynamically generated RO sample `(src_romaji, tgt_romaji)`."""
         self.summary.checked_ro_samples += 1
         s = src.strip().lower()
         t = tgt.strip().lower()
+        hs = _sha16(s)
+        ht = _sha16(t)
+        # 1. Input-level isolation: ANY held-out Gold RO input `src` (`wtashi`, `arigat`, ...) -> ANY `tgt` is forbidden!
+        if hs in self._ro_eval_srcs or ht in self._ro_eval_srcs or ht in self._ro_eval_tgts:
+            self.summary.blocked_ro_samples += 1
+            return True
         if _sha16(f"{s}\t{t}") in self._ro_eval_pairs:
             self.summary.blocked_ro_samples += 1
             return True
-        if s == t and s in self._ro_eval_clean_srcs:
+        # 2. Kana-level isolation across ALL romanization variants (Hepburn/Kunrei/Mixed) for BOTH src and tgt!
+        src_kana = romaji_to_kana(s)
+        if src_kana and _sha16(src_kana) in self._ro_exact:
             self.summary.blocked_ro_samples += 1
             return True
         tgt_kana = romaji_to_kana(t)
@@ -290,9 +337,7 @@ def build_eval_leak_guard(
 ) -> EvalLeakGuard:
     """Single-source-of-truth builder registering ALL 300 Gold EN + ALL 300 Gold RO + Val + External evals."""
     guard = EvalLeakGuard()
-    # ALL 300 Gold EN (including ALL 224 empty-ctx entries & all 30 clean_prefix entries!)
     guard.register_en_eval_triples((g["left_ctx"], g["src"], g["tgt"]) for g in gold_en)
-    # ALL 300 Gold RO (including ALL 25 clean_prefix entries & all typo pairs!)
     guard.register_ro_eval_pairs((g["src"], g["tgt"]) for g in gold_ro)
     if val_en_rows:
         guard.register_en_eval_pairs(

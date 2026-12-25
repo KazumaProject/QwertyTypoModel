@@ -268,11 +268,12 @@ def _inject_single_insertion(s: str, rng: random.Random) -> Optional[str]:
 
 
 def _inject_en_cognitive(word: str, rng: random.Random) -> Optional[str]:
-    """Inject realistic cognitive spelling error or apostrophe drop in English."""
-    # Apostrophe omission (don't -> dont, i'm -> im, you're -> youre)
+    """Inject realistic cognitive spelling error or unambiguous contraction apostrophe drop in English."""
+    # Apostrophe omission ONLY for unambiguous non-word contractions (don't -> dont, can't -> cant),
+    # NEVER for arbitrary possessives (`dog's -> dogs`, `consort's -> consorts`) that collide with plurals!
     if "'" in word and rng.random() < 0.70:
         cand = word.replace("'", "")
-        if cand != word:
+        if cand != word and cand in UNAMBIGUOUS_CONTRACTION_DROPS:
             return cand
 
     # Exact or substring rule matches

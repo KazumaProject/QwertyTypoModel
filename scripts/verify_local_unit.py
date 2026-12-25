@@ -129,23 +129,39 @@ def main() -> None:
             assert romaji_to_kana(g["src"]) != romaji_to_kana(g["tgt"]), f"RO Gold equiv kana typo: {g}"
     print("[5] Gold 600 (EN 300 + RO 300) validity & <=2-pass representability: PASSED")
 
-    # Strict EvalLeakGuard verification across ALL 300 Gold EN + ALL 300 Gold RO!
+    # Strict INPUT-LEVEL EvalLeakGuard verification across ALL 300 Gold EN + ALL 300 Gold RO!
     full_guard = build_eval_leak_guard(gold_en=gold_en, gold_ro=gold_ro)
     empty_ctx_gold_en = [g for g in gold_en if not g["left_ctx"]]
     assert len(empty_ctx_gold_en) == 225, f"Expected 225 empty-ctx Gold EN cases, got {len(empty_ctx_gold_en)}"
+    # Verify NO empty-ctx noisy Gold EN input is a valid English word (`phobe`/`coffer` regression guard)
     for g in empty_ctx_gold_en:
+        if g["src"] != g["tgt"]:
+            assert g["src"] not in clean_vocab, f"Empty-ctx noisy Gold EN src is valid EN word: {g}"
         assert full_guard.is_en_leaked("", g["tgt"]), f"Empty-ctx Gold EN bypassed is_en_leaked: {g}"
         assert full_guard.is_en_sample_leaked("", g["src"], g["tgt"]), f"Empty-ctx Gold EN bypassed sample guard: {g}"
+    # Verify STRICT INPUT-LEVEL isolation: ANY target (even unrelated!) for ALL 300 Gold EN inputs is blocked!
+    assert full_guard.is_en_sample_leaked("", "workd", "word"), "Input-level EN leak: workd -> word MUST be blocked!"
+    assert full_guard.is_en_sample_leaked("in_the", "workd", "word"), "Global empty-ctx typo EN leak MUST be blocked!"
+    assert full_guard.is_en_sample_leaked("he_came", "form", "farm"), "Ctx input-level EN leak MUST be blocked!"
     for g in gold_en:
         assert full_guard.is_en_leaked(g["left_ctx"], g["tgt"]), f"Gold EN bypassed is_en_leaked: {g}"
         assert full_guard.is_en_sample_leaked(g["left_ctx"], g["src"], g["tgt"]), f"Gold EN bypassed sample guard: {g}"
+        assert full_guard.is_en_sample_leaked(g["left_ctx"], g["src"], "unrelatedtarget"), (
+            f"Gold EN bypassed INPUT-LEVEL guard with alternate target: {g}"
+        )
 
     ro_clean_prefix_gold = [g for g in gold_ro if g["category"] == "clean_prefix"]
     assert len(ro_clean_prefix_gold) == 25, f"Expected 25 Gold RO clean_prefix cases, got {len(ro_clean_prefix_gold)}"
+    # Verify STRICT INPUT-LEVEL isolation for RO: ANY target (e.g. wtashi -> atashi, arigat -> arigato) is blocked!
+    assert full_guard.is_ro_sample_leaked("wtashi", "atashi"), "Input-level RO leak: wtashi -> atashi MUST be blocked!"
+    assert full_guard.is_ro_sample_leaked("arigat", "arigato"), "Prefix input-level RO leak MUST be blocked!"
     for g in ro_clean_prefix_gold:
         assert full_guard.is_ro_sample_leaked(g["src"], g["tgt"]), f"Gold RO clean_prefix bypassed sample guard: {g}"
     for g in gold_ro:
         assert full_guard.is_ro_sample_leaked(g["src"], g["tgt"]), f"Gold RO bypassed sample guard: {g}"
+        assert full_guard.is_ro_sample_leaked(g["src"], "betsunokotoba"), (
+            f"Gold RO bypassed INPUT-LEVEL guard with alternate target: {g}"
+        )
 
     # 20,000 dynamic noise + post-context-dropout leak stress test
     high_freq_en = frozenset(list(sorted(clean_vocab))[:30_000])
@@ -185,7 +201,7 @@ def main() -> None:
                 if len(sp.src) < len(sp.tgt) and len(rk) <= 2:
                     assert not all(("\u3041" <= ch <= "\u3096") or ch == "ー" for ch in rk), f"Short RO omit: {sp}"
     print("[6] Dynamic noise & post-dropout leak stress test (20,000 samples, 0 leaks, 0 collisions): PASSED")
-    print("[7] EvalLeakGuard: ALL 225 empty-ctx Gold EN + ALL 25 Gold RO clean_prefix + post-dropout blocked: PASSED")
+    print("[7] EvalLeakGuard: ALL 300 EN + ALL 300 RO INPUT-LEVEL isolation (workd->word, wtashi->atashi, 25 prefixes): PASSED")
 
     # Gate 0 completeness MUST fail on empty or underfilled dataset!
     empty_rep = run_qa_audit_on_records([], [], expected_en_min=10, expected_ro_min=10)

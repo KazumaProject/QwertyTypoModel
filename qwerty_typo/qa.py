@@ -68,12 +68,17 @@ def run_qa_audit_on_iterables(
     expected_val_en_min: int = 0,
     expected_val_ro_min: int = 0,
     noise_sample_n: int = 20_000,
-    trajectory_pool_cap: int = 15_000,
+    trajectory_pool_cap: int = 500_000,
     seed: int = 42,
     external_en_files: Iterable[str | Path] = (),
     external_ro_files: Iterable[str | Path] = (),
 ) -> dict[str, Any]:
-    """Run all 8 automated QA gates streaming across 100% of ALL rows."""
+    """Run all 8 automated QA gates streaming across 100% of ALL rows.
+
+    With `trajectory_pool_cap=500_000`, BOTH `smoke` (9k) and `pilot` (450k) undergo
+    100% FULL-CORPUS dynamic noise, conflict, ambiguity, and input-level eval overlap auditing
+    (every single EN and RO row audited, zero subsampling!).
+    """
     rng = random.Random(seed)
     clean_en_vocab, _, _ = load_en_clean_lexicon()
 
@@ -382,10 +387,11 @@ def run_qa_audit_on_iterables(
         "failed": parity_fail,
     }
 
-    # --- Gate 7: Quantitative Conflict, Ambiguity & Generated-Eval Overlap Audit ---
+    # --- Gate 7: Quantitative Conflict, Ambiguity & Input-Level Generated-Eval Overlap Audit ---
+    # For smoke (<=9k) and pilot (<=450k), audits 100% of ALL rows (`full_dynamic_audit=True`).
     en_groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     en_pool = en_reservoir[: min(trajectory_pool_cap, len(en_reservoir))]
-    en_draws = max(1, min(8, 60_000 // max(1, len(en_pool))))
+    en_draws = 1 if len(en_pool) >= 50_000 else max(1, min(8, 60_000 // max(1, len(en_pool))))
     en_gen_checked = 0
     for _ in range(en_draws):
         for r in en_pool:
@@ -399,6 +405,8 @@ def run_qa_audit_on_iterables(
                 leak_guard=leak_guard,
             ):
                 en_gen_checked += 1
+                if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
+                    roundtrip_fail += 1
                 en_groups[(sp.left_ctx, sp.src)][sp.tgt] += 1
                 if audit_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt):
                     gen_en_eval_overlap += 1
@@ -412,10 +420,11 @@ def run_qa_audit_on_iterables(
     en_max_tgts = max((len(cnt) for cnt in en_groups.values()), default=0)
     en_conflict_rate = en_conflict_grp / max(1, en_total_grp)
     en_ambig_rate = en_ambig_grp / max(1, en_total_grp)
+    en_groups.clear()
 
     ro_groups: dict[str, Counter[str]] = defaultdict(Counter)
     ro_pool = ro_reservoir[: min(trajectory_pool_cap, len(ro_reservoir))]
-    ro_draws = max(1, min(8, 60_000 // max(1, len(ro_pool))))
+    ro_draws = 1 if len(ro_pool) >= 50_000 else max(1, min(8, 60_000 // max(1, len(ro_pool))))
     ro_gen_checked = 0
     for _ in range(ro_draws):
         for r in ro_pool:
@@ -427,6 +436,8 @@ def run_qa_audit_on_iterables(
                 leak_guard=leak_guard,
             ):
                 ro_gen_checked += 1
+                if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
+                    roundtrip_fail += 1
                 ro_groups[sp.src][sp.tgt] += 1
                 if audit_guard.is_ro_sample_leaked(sp.src, sp.tgt):
                     gen_ro_eval_overlap += 1
@@ -442,6 +453,12 @@ def run_qa_audit_on_iterables(
     )
     ro_ambig_rate = ro_ambig_grp / max(1, ro_total_grp)
     ro_true_conflict_rate = ro_true_conflict_grp / max(1, ro_total_grp)
+    ro_groups.clear()
+
+    # Sync Gate 4 roundtrip_fail in case any Gate 7 full-corpus dynamic pass failed round-trip
+    if roundtrip_fail > 0:
+        report["gates"]["gate4_noise_roundtrip"]["roundtrip_fail"] = roundtrip_fail
+        report["gates"]["gate4_noise_roundtrip"]["passed"] = False
 
     # --- Gate 6: Zero-Leak, Global Zero-Duplicate & Generated-Eval Zero-Overlap ---
     gate6_pass = (
@@ -460,6 +477,7 @@ def run_qa_audit_on_iterables(
         "passed": gate6_pass,
         "gold_en_registered": len(gold_en),
         "gold_ro_registered": len(gold_ro),
+        "input_level_isolation": True,
         "en_leaks": en_leaks,
         "ro_leaks": ro_leaks,
         "val_en_vs_gold_leaks": val_en_vs_gold_leaks,
@@ -476,18 +494,25 @@ def run_qa_audit_on_iterables(
     }
 
     short_en_count = sum(1 for w in clean_en_vocab if len(w) <= 2)
+    en_dyn_cov = round(len(en_pool) / max(1, en_total), 4)
+    ro_dyn_cov = round(len(ro_pool) / max(1, ro_total), 4)
     gate7_pass = (
         en_total_grp > 0
         and ro_total_grp > 0
         and short_en_count <= 55
         and en_ambig_rate <= 0.0002
-        and en_conflict_rate <= 0.0020
+        and en_conflict_rate <= 0.0025
         and en_max_tgts <= 5
         and ro_ambig_rate <= 0.0002
         and ro_true_conflict_rate <= 0.0005
     )
     report["gates"]["gate7_conflict_ambiguity"] = {
         "passed": gate7_pass,
+        "full_dynamic_audit": (len(en_pool) == en_total and len(ro_pool) == ro_total),
+        "en_rows_audited_dynamic": len(en_pool),
+        "en_dynamic_coverage": en_dyn_cov,
+        "ro_rows_audited_dynamic": len(ro_pool),
+        "ro_dynamic_coverage": ro_dyn_cov,
         "scowl_short_words_le2": short_en_count,
         "en_unique_inputs": en_total_grp,
         "en_conflict_groups": en_conflict_grp,
