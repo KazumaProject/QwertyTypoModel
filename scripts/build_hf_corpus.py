@@ -16,10 +16,10 @@ Design guarantees:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gc
 import hashlib
 import json
-import multiprocessing as mp
 import os
 import random
 import re
@@ -395,6 +395,57 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
     return out
 
 
+def _run_bounded_ja_stream(
+    doc_iter: Iterator[str],
+    workers: int,
+    batch_docs: int,
+    on_slices: Any,
+) -> None:
+    """Process a Japanese text stream with bounded in-flight ProcessPoolExecutor tasks.
+
+    Prevents HTTP stream over-buffering and guarantees instant clean exit once `on_slices(slices)` returns True.
+    """
+    max_in_flight = max(2, workers * 2)
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_init_ja_worker,
+    ) as ex:
+        in_flight: set[concurrent.futures.Future] = set()
+        buf: list[str] = []
+        done_flag = False
+
+        def _drain(block_all: bool = False) -> bool:
+            nonlocal done_flag
+            while in_flight and (block_all or len(in_flight) >= max_in_flight):
+                finished, _ = concurrent.futures.wait(
+                    in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in finished:
+                    in_flight.remove(fut)
+                    if done_flag:
+                        continue
+                    slices = fut.result()
+                    if on_slices(slices):
+                        done_flag = True
+                if done_flag:
+                    for fut in list(in_flight):
+                        fut.cancel()
+                    return True
+            return done_flag
+
+        for doc in doc_iter:
+            buf.append(doc)
+            if len(buf) >= batch_docs:
+                in_flight.add(ex.submit(_ja_chunk_to_kana_slices, buf))
+                buf = []
+                if _drain(block_all=False):
+                    break
+        if buf and not done_flag:
+            in_flight.add(ex.submit(_ja_chunk_to_kana_slices, buf))
+        if not done_flag:
+            _drain(block_all=True)
+
+
 # ---------------------------------------------------------------------------
 # Guard & Synthetic Long-Tail generators (CC0-1.0)
 # ---------------------------------------------------------------------------
@@ -702,7 +753,7 @@ def run_build(args: argparse.Namespace) -> None:
                 print(f"[EN] Progress: {en_written:,}/{en_target:,} (unique={len(en_counts):,})", flush=True)
 
         # 4a. Guard + Minimal Pairs
-        en_guard_target = max(1_000, int(en_target * 0.04))
+        en_guard_target = max(200, int(en_target * 0.04))
         for row in generate_en_guard_rows(guard_words, clean_en_vocab, en_guard_target, rng):
             if not leak_guard.is_en_leaked(row["left_ctx"], row["word"]):
                 en_buf.append(row)
@@ -812,33 +863,25 @@ def run_build(args: argparse.Namespace) -> None:
             _flush_ro_shard(force=True)
         else:
             # First add curated Japanese guard rows
-            ro_guard_target = max(1_000, int(ro_target * 0.05))
+            ro_guard_target = max(150, int(ro_target * 0.05))
             ro_guard_rows = generate_ro_guard_rows(ro_guard_target, rng)
 
-            def _batched(it: Iterator[str], batch_n: int = 2000) -> Iterator[list[str]]:
-                b: list[str] = []
-                for x in it:
-                    b.append(x)
-                    if len(b) >= batch_n:
-                        yield b
-                        b = []
-                if b:
-                    yield b
+            # 5a. Val RO using file 0 ONLY (physically disjoint from Train files 1+!)
+            val_ro_stream = _iter_hf_parquet_uris(fineweb_ja_uris[:1], "text", max_docs=10_000, skip_docs=0)
 
-            # 5a. Val RO in dedicated pool using file 0 ONLY (physically disjoint from Train files 1+!)
-            with mp.Pool(processes=args.workers, initializer=_init_ja_worker) as val_pool:
-                val_ro_stream = _iter_hf_parquet_uris(fineweb_ja_uris[:1], "text", max_docs=10_000, skip_docs=0)
-                for slice_list in val_pool.imap_unordered(_ja_chunk_to_kana_slices, _batched(val_ro_stream, 500)):
-                    for kana, bkt in slice_list:
-                        h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
-                        if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
-                            continue
-                        ro_seen_hashes.add(h)
-                        val_ro_rows.append({"kana": kana, "source": SRC_RO_FINEWEB2, "len_bucket": bkt, "is_guard": False})
-                        if len(val_ro_rows) >= val_ro_n:
-                            break
+            def _on_val_ro_slices(slice_list: list[tuple[str, int]]) -> bool:
+                for kana, bkt in slice_list:
+                    h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
+                    if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
+                        continue
+                    ro_seen_hashes.add(h)
+                    val_ro_rows.append({"kana": kana, "source": SRC_RO_FINEWEB2, "len_bucket": bkt, "is_guard": False})
                     if len(val_ro_rows) >= val_ro_n:
-                        break
+                        return True
+                return False
+
+            _run_bounded_ja_stream(val_ro_stream, workers=args.workers, batch_docs=64, on_slices=_on_val_ro_slices)
+            print(f"[RO] Collected fixed Val RO: {len(val_ro_rows):,}", flush=True)
             leak_guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows)
             val_ro_path = tmp_dir / "val_ro.parquet"
             _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
@@ -880,26 +923,34 @@ def run_build(args: argparse.Namespace) -> None:
             }
             bucket_counts: Counter[int] = Counter()
 
-            with mp.Pool(processes=args.workers, initializer=_init_ja_worker) as pool:
-                for src_id, src_limit, doc_iter in ro_sources:
-                    src_added = 0
-                    for slice_list in pool.imap_unordered(_ja_chunk_to_kana_slices, _batched(doc_iter, 1000)):
-                        for kana, bkt in slice_list:
-                            if bucket_counts[bkt] >= bucket_caps[bkt]:
-                                continue
-                            h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
-                            if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
-                                continue
-                            ro_seen_hashes.add(h)
-                            bucket_counts[bkt] += 1
-                            ro_buf.append({"kana": kana, "source": src_id, "len_bucket": bkt, "is_guard": False})
-                            src_added += 1
-                            if len(ro_buf) >= shard_size:
-                                _flush_ro_shard()
-                            if ro_written + len(ro_buf) >= ro_target or src_added >= src_limit:
-                                break
-                        if ro_written + len(ro_buf) >= ro_target or src_added >= src_limit:
-                            break
+            for src_id, src_limit, doc_iter in ro_sources:
+                if ro_written + len(ro_buf) >= ro_target:
+                    break
+                src_added = [0]
+
+                def _on_train_ro_slices(slice_list: list[tuple[str, int]]) -> bool:
+                    for kana, bkt in slice_list:
+                        if bucket_counts[bkt] >= bucket_caps[bkt]:
+                            continue
+                        h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
+                        if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
+                            continue
+                        ro_seen_hashes.add(h)
+                        bucket_counts[bkt] += 1
+                        ro_buf.append({"kana": kana, "source": src_id, "len_bucket": bkt, "is_guard": False})
+                        src_added[0] += 1
+                        if len(ro_buf) >= shard_size:
+                            _flush_ro_shard()
+                        if ro_written + len(ro_buf) >= ro_target or src_added[0] >= src_limit:
+                            return True
+                    return False
+
+                _run_bounded_ja_stream(
+                    doc_iter,
+                    workers=args.workers,
+                    batch_docs=128 if args.mode != "full" else 256,
+                    on_slices=_on_train_ro_slices,
+                )
             _flush_ro_shard(force=True)
             uploader.flush("Commit Romaji shards")
 
