@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Standalone Zero-Leak Evaluator for trained Sumire QWERTY checkpoints (`.pt` or `KTV4` INT8 `.bin`).
+
+Evaluates on:
+  - Held-out Gold EN 300 + Gold RO 300
+  - Public real human English typo benchmark (`jhu-clsp/jfleg` test)
+  - Official Japanese benchmarks (AJIMEE v1 / AJIMEE v2 overall, dev, test / Anthy)
+    for 3-style (Hepburn / Kunrei / Mobile-mixed) clean Romaji FPR & kana non-degradation
+  - Optional real Sumire smartphone QWERTY keylog JSONL
+
+Can fetch a checkpoint directly from Hugging Face Model Repo (`--hf-model-repo` + `--hf-model-prefix`)
+into a temporary directory so local Mac SSD usage stays 0 GB!
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import torch
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from qwerty_typo.evaluator import (
+    evaluate_cases_ktv4_int8,
+    evaluate_cases_pytorch,
+    fetch_jfleg_test_cases,
+    load_custom_eval_jsonl,
+    load_official_ajimee_splits,
+    load_official_anthy_cases,
+    strip_error_examples,
+)
+from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
+from qwerty_typo.model import KTV4Int8NumpyRunner, QwertyTypoV4Model
+from qwerty_typo.resources import load_en_clean_lexicon
+
+
+def _load_model_from_pt(pt_path: Path, device: torch.device) -> tuple[QwertyTypoV4Model, dict[str, Any]]:
+    ckpt = torch.load(pt_path, map_location=device, weights_only=False)
+    cfg = ckpt["config"]
+    model = QwertyTypoV4Model(
+        vocab_size=int(cfg["vocab_size"]),
+        num_tags=int(cfg["num_tags"]),
+        d_model=int(cfg["d_model"]),
+        n_heads=int(cfg["n_heads"]),
+        num_layers=int(cfg["num_layers"]),
+        d_ff=int(cfg["d_ff"]),
+        max_len=int(cfg["max_len"]),
+        dropout=0.0,
+        pad_id=int(cfg["pad_id"]),
+    ).to(device)
+    model.load_state_dict(ckpt["model"])
+    model.eval()
+    return model, cfg
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Evaluate Sumire QWERTY model on Gold, JFLEG, and official AJIMEE/Anthy.")
+    p.add_argument("--pt", type=Path, default=None, help="Local best_model.pt checkpoint")
+    p.add_argument("--ktv4-bin", type=Path, default=None, help="Local KTV4 INT8 .bin file")
+    p.add_argument("--hf-model-repo", type=str, default="", help="Optional HF model repo to pull best_model.pt/eval_report.json")
+    p.add_argument("--hf-model-prefix", type=str, default="pilot_v1")
+    p.add_argument("--tau-en", type=float, default=0.0, help="<=0 uses tau_en from eval_report.json or 0.80")
+    p.add_argument("--tau-ro", type=float, default=0.0, help="<=0 uses tau_ro from eval_report.json or 0.80")
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--skip-jfleg", action="store_true")
+    p.add_argument("--ajimee-v2-dir", type=Path, default=None, help="Path containing legacy_v1.json, evaluation_items.json, dev.json, test.json")
+    p.add_argument("--anthy-jsonl", type=Path, default=None, help="Path to anthy.jsonl")
+    p.add_argument("--ro-real-keylog-jsonl", type=Path, default=None)
+    p.add_argument("--en-real-keylog-jsonl", type=Path, default=None)
+    p.add_argument("--out-json", type=Path, default=None)
+    args = p.parse_args()
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sumire_qwerty_eval_"))
+    try:
+        pt_path = args.pt
+        ktv4_path = args.ktv4_bin
+        tau_en = args.tau_en
+        tau_ro = args.tau_ro
+
+        if args.hf_model_repo and pt_path is None and ktv4_path is None:
+            from huggingface_hub import hf_hub_download
+
+            token = os.environ.get("HF_TOKEN", "").strip() or None
+            pfx = args.hf_model_prefix.strip("/")
+            prefix_slash = f"{pfx}/" if pfx else ""
+            pt_path = Path(
+                hf_hub_download(args.hf_model_repo, repo_type="model", filename=f"{prefix_slash}best_model.pt", local_dir=str(tmp_dir), token=token)
+            )
+            try:
+                rep_p = Path(
+                    hf_hub_download(args.hf_model_repo, repo_type="model", filename=f"{prefix_slash}eval_report.json", local_dir=str(tmp_dir), token=token)
+                )
+                prev_rep = json.loads(rep_p.read_text(encoding="utf-8"))
+                if tau_en <= 0:
+                    tau_en = float(prev_rep.get("tau_en", 0.80))
+                if tau_ro <= 0:
+                    tau_ro = float(prev_rep.get("tau_ro", 0.80))
+            except Exception:
+                pass
+
+        if tau_en <= 0:
+            tau_en = 0.80
+        if tau_ro <= 0:
+            tau_ro = 0.80
+
+        if pt_path is None and ktv4_path is None:
+            raise RuntimeError("Provide one of --pt, --ktv4-bin, or --hf-model-repo")
+
+        if args.device == "auto":
+            device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+        else:
+            device = torch.device(args.device)
+        use_bf16 = device.type in ("cuda", "mps")
+
+        model = None
+        runner = None
+        if pt_path is not None:
+            model, cfg = _load_model_from_pt(pt_path, device)
+            backend = f"pytorch:{device.type} (bf16={use_bf16}, params={cfg['num_params']:,})"
+        else:
+            assert ktv4_path is not None
+            runner = KTV4Int8NumpyRunner(ktv4_path)
+            backend = f"ktv4_int8:{ktv4_path.name}"
+
+        def _eval(cases: list[dict[str, Any]], mode: str, compute_top3: bool = True) -> dict[str, Any]:
+            tau = tau_en if mode == "en" else tau_ro
+            if model is not None:
+                return evaluate_cases_pytorch(
+                    model, cases, mode=mode, device=device, tau=tau, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=compute_top3
+                )
+            assert runner is not None
+            return evaluate_cases_ktv4_int8(runner, cases, mode=mode, tau=tau)
+
+        clean_en_vocab, _, _ = load_en_clean_lexicon()
+        gold_en = build_gold_en_300()
+        gold_ro = build_gold_ro_300()
+
+        report: dict[str, Any] = {
+            "backend": backend,
+            "tau_en": tau_en,
+            "tau_ro": tau_ro,
+            "gold_en_300": strip_error_examples(_eval(gold_en, "en")),
+            "gold_ro_300": strip_error_examples(_eval(gold_ro, "ro")),
+        }
+
+        if not args.skip_jfleg:
+            jfleg_cases = fetch_jfleg_test_cases(clean_en_vocab)
+            report["jfleg_real_en"] = strip_error_examples(_eval(jfleg_cases, "en"))
+
+        official_ja: dict[str, Any] = {}
+        if args.ajimee_v2_dir is not None:
+            for sname, scases in load_official_ajimee_splits(args.ajimee_v2_dir).items():
+                if scases:
+                    official_ja[sname] = strip_error_examples(_eval(scases, "ro", compute_top3=False))
+        if args.anthy_jsonl is not None:
+            anthy_cases = load_official_anthy_cases(args.anthy_jsonl)
+            if anthy_cases:
+                official_ja["anthy"] = strip_error_examples(_eval(anthy_cases, "ro", compute_top3=False))
+        if official_ja:
+            report["official_ja_benchmarks"] = official_ja
+
+        if args.ro_real_keylog_jsonl is not None and args.ro_real_keylog_jsonl.is_file():
+            report["real_mobile_keylog_ro"] = strip_error_examples(_eval(load_custom_eval_jsonl(args.ro_real_keylog_jsonl, "ro"), "ro"))
+        if args.en_real_keylog_jsonl is not None and args.en_real_keylog_jsonl.is_file():
+            report["real_mobile_keylog_en"] = strip_error_examples(_eval(load_custom_eval_jsonl(args.en_real_keylog_jsonl, "en"), "en"))
+
+        txt = json.dumps(report, ensure_ascii=False, indent=2)
+        if args.out_json is not None:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(txt, encoding="utf-8")
+        print(txt)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
