@@ -357,10 +357,13 @@ def generate_en_sample(
 
         if not noisy or noisy == word or len(noisy) < 2:
             continue
-        # Rule B (Context-free real-word collision guard):
-        # When left_ctx is empty, reject noisy strings that collide with another high-freq valid English word
-        # (unless it's a known contraction apostrophe drop like dont -> don't, which is handled separately).
-        if not eff_ctx and noisy in high_freq_en_words and not ("'" in word and word.replace("'", "") == noisy):
+        # Rule B (Real-word collision guard):
+        # Reject noisy strings that collide with another high-freq valid English word when
+        # left_ctx is empty OR too short (single word) to disambiguate (blocks `had -> has`, `be -> bee`),
+        # except unambiguous contraction apostrophe drops (`dont -> don't`).
+        is_contraction_drop = "'" in word and word.replace("'", "") == noisy
+        weak_ctx = (not eff_ctx) or ("_" not in eff_ctx)
+        if weak_ctx and noisy in high_freq_en_words and not is_contraction_drop:
             continue
         # Guard against creating a noisy string that equals a common mid-typing prefix of many words when trailing omit
         if len(noisy) < len(word) and word.startswith(noisy) and noisy in en_prefix_set:
@@ -449,8 +452,17 @@ def generate_ro_sample(
         if noisy_kana == kana:
             continue
 
-        # Rule B (Short standalone real-word collision guard):
+        # Rule B (Short standalone real-word collision & trailing particle swap guard):
         if len(kana) <= 4 and noisy_kana in high_freq_kana_words:
+            continue
+        # Never train ambiguous trailing particle-only swaps (e.g. `terebiha -> terebiga`, `...wo -> ...no`)
+        if (
+            len(noisy_kana) == len(kana)
+            and len(kana) >= 2
+            and noisy_kana[:-1] == kana[:-1]
+            and noisy_kana[-1] in "はがをにでともへ"
+            and kana[-1] in "はがをにでともへ"
+        ):
             continue
 
         passes = decompose_to_passes(noisy, clean_ro, max_passes=2)

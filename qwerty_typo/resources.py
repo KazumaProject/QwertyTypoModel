@@ -175,6 +175,7 @@ MODERN_JA_READING_OVERRIDES: dict[str, str] = {
     "メニュー": "めにゅー", "ランチ": "らんち", "ディナー": "でぃなー", "デザート": "でざーと",
     "サラダ": "さらだ", "パスタ": "ぱすた", "ピザ": "ぴざ", "ハンバーガー": "はんばーがー",
     "サンドイッチ": "さんどいっち", "チョコレート": "ちょこれーと", "アイスクリーム": "あいすくりーむ",
+    "描き下ろし": "かきおろし", "描きおろし": "かきおろし", "書き下ろし": "かきおろし",
     "ケーキ": "けーき", "ジュース": "じゅーす", "ビール": "びーる", "ワイン": "わいん",
 }
 
@@ -220,6 +221,23 @@ JA_GUARD_TEMPLATES: tuple[str, ...] = (
 )
 
 
+# IME auto-correction safety list: never auto-correct typos into vulgar/offensive words
+KNOWN_EN_PROFANITY_DENY: frozenset[str] = frozenset(
+    {
+        "fuck", "fucks", "fucked", "fucker", "fuckers", "fucking", "motherfucker", "motherfucking",
+        "shit", "shits", "shitty", "shitting", "bullshit", "horseshit", "dipshit",
+        "bitch", "bitches", "bitching", "bitchy", "sonofabitch",
+        "cunt", "cunts", "slut", "sluts", "slutty", "whore", "whores",
+        "asshole", "assholes", "bastard", "bastards", "dickhead", "dickheads",
+        "cocksucker", "cocksuckers", "twat", "twats", "wanker", "wankers",
+        "prick", "pricks", "pussy", "pussies", "tit", "tits", "titties",
+        "nigger", "niggers", "nigga", "niggas", "faggot", "faggots", "fag", "fags",
+        "retard", "retards", "retarded", "spic", "chink", "kike", "wetback",
+        "skank", "skanks", "tramp", "douchebag", "douchebags", "jackass", "jackasses",
+    }
+)
+
+
 def load_en_clean_lexicon(resources_dir: Path = RESOURCES_DIR) -> tuple[frozenset[str], dict[str, str], frozenset[str]]:
     """Load SCOWL size-70 clean English words + Sumire manual words (ZERO CC-BY-SA, ZERO web misspellings).
 
@@ -228,41 +246,44 @@ def load_en_clean_lexicon(resources_dir: Path = RESOURCES_DIR) -> tuple[frozense
     scowl_path = resources_dir / "scowl_en_70.txt.gz"
     manual_path = resources_dir / "sumire_en_manual_words.json"
 
+    blocked = KNOWN_EN_MISSPELLINGS_DENY | KNOWN_EN_PROFANITY_DENY
     words: set[str] = set()
     with gzip.open(scowl_path, "rt", encoding="utf-8") as f:
         for ln in f:
             w = ln.strip().lower()
-            if w and w not in KNOWN_EN_MISSPELLINGS_DENY:
+            if w and w not in blocked:
                 words.add(w)
 
     manual = json.loads(manual_path.read_text(encoding="utf-8"))
     contractions: dict[str, str] = manual.get("contractions", {})
     for w in manual.get("extra_words", []):
         wl = w.lower()
-        if wl and wl not in KNOWN_EN_MISSPELLINGS_DENY:
+        if wl and wl not in blocked:
             words.add(wl)
     guard_words = frozenset(w.lower() for w in manual.get("guard_words", []) if w)
     return frozenset(words), contractions, guard_words
 
 
-def compute_en_word_cap(rank: int, scale: float = 1.0) -> tuple[int, int]:
-    """Return `(max_cap, freq_tier)` for English rank `rank` (1-indexed) to achieve 30M balanced pairs.
+def compute_en_word_cap(rank: int, scale: float = 1.0) -> tuple[int, int, float]:
+    """Return `(max_cap, freq_tier, p_keep)` for English rank `rank` (1-indexed).
 
-    `scale=0.01` gives the exact Pilot 1% caps (~300k pairs).
+    Combines hard per-word `max_cap` with online Zipf probabilistic subsampling `p_keep`
+    so EVERY shard (from shard 0 to shard 59, and in smoke/pilot/full) maintains balanced
+    Top-100 share (~7-11%) and uniform long-tail representation.
     """
     if rank <= 100:
-        cap, tier = 20_000, 0
+        cap, tier, p_keep = 18_000, 0, 0.06
     elif rank <= 1_000:
-        cap, tier = 4_500, 1
+        cap, tier, p_keep = 4_500, 1, 0.30
     elif rank <= 5_000:
-        cap, tier = 1_800, 2
+        cap, tier, p_keep = 1_800, 2, 0.70
     elif rank <= 15_000:
-        cap, tier = 600, 3
+        cap, tier, p_keep = 600, 3, 1.00
     elif rank <= 30_000:
-        cap, tier = 250, 4
+        cap, tier, p_keep = 250, 4, 1.00
     elif rank <= 80_000:
-        cap, tier = 80, 5
+        cap, tier, p_keep = 80, 5, 1.00
     else:
-        cap, tier = 30, 6
+        cap, tier, p_keep = 30, 6, 1.00
     scaled = max(1, int(round(cap * scale)))
-    return scaled, tier
+    return scaled, tier, p_keep

@@ -75,6 +75,7 @@ RE_JA_SENT_SPLIT = re.compile(r"(?<=[。！？\n])")
 RE_EN_SENT_SPLIT = re.compile(r"(?<=[.!?\n])\s+")
 RE_HAS_JA = re.compile(r"[\u3041-\u3096\u30A1-\u30F6\u4E00-\u9FFF]")
 RE_HAS_ASCII_LETTER = re.compile(r"[A-Za-z]")
+RE_HAS_DIGIT = re.compile(r"[0-9０-９]")
 RE_BAD_WEB_NOISE = re.compile(r"(?:http|www\.|\.com|\.jp|\.html|copyright|all rights reserved)", re.IGNORECASE)
 RE_JA_BOILERPLATE = re.compile(
     r"(?:本文へジャンプ|メインコンテンツへ|メニューを飛ばす|ページトップへ|トップページへ戻る|"
@@ -329,7 +330,12 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
             sent = RE_MD_PREFIX.sub("", sent).strip()
             if len(sent) < 4 or len(sent) > 120:
                 continue
-            if RE_HAS_ASCII_LETTER.search(sent) or RE_BAD_WEB_NOISE.search(sent) or RE_JA_BOILERPLATE.search(sent):
+            if (
+                RE_HAS_ASCII_LETTER.search(sent)
+                or RE_HAS_DIGIT.search(sent)
+                or RE_BAD_WEB_NOISE.search(sent)
+                or RE_JA_BOILERPLATE.search(sent)
+            ):
                 continue
             # Require predominantly Japanese characters
             ja_chars = len(RE_HAS_JA.findall(sent))
@@ -345,6 +351,7 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
             bunsetsu_list: list[str] = []
             cur: list[str] = []
             valid_sent = True
+            consec_numerals = 0
             for m in morphemes:
                 surf = m.surface()
                 pos = m.part_of_speech()
@@ -354,10 +361,18 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                     if cur:
                         bunsetsu_list.append("".join(cur))
                         cur = []
+                    consec_numerals = 0
                     continue
                 if pos0 == "記号":
                     valid_sent = False
                     break
+                if pos1 == "数詞":
+                    consec_numerals += 1
+                    if consec_numerals >= 3:
+                        valid_sent = False
+                        break
+                else:
+                    consec_numerals = 0
 
                 override = MODERN_JA_READING_OVERRIDES.get(surf)
                 if override is not None:
@@ -477,10 +492,18 @@ def generate_en_guard_rows(
     target_n: int,
     rng: random.Random,
 ) -> list[dict[str, Any]]:
-    templates = [
-        ("i_use", ""), ("check_on", ""), ("open", ""), ("install", ""),
-        ("update", ""), ("running", ""), ("using", ""), ("in", ""), ("", ""),
-    ]
+    casual_slang = {
+        "btw", "lol", "omg", "idk", "tbh", "imo", "imho", "fyi", "asap", "brb", "afk", "thx", "ty", "np",
+        "gonna", "wanna", "gotta", "kinda", "sorta", "dunno", "yeah", "yep", "nope", "okay", "ok",
+    }
+    place_food = {
+        "tokyo", "osaka", "kyoto", "shibuya", "shinjuku", "yokohama", "nagoya", "sapporo", "fukuoka",
+        "anime", "manga", "ramen", "sushi", "karaoke", "matcha", "sakura",
+    }
+    tech_templates = ("i_use", "check_on", "open", "install", "update", "using", "in", "")
+    casual_templates = ("hey", "i_am", "i_really", "well,", "okay,", "so", "")
+    place_templates = ("in", "near", "love", "visit", "eat", "from", "")
+
     gw_list = sorted(w for w in guard_words if w in clean_en_vocab and is_valid_en_word(w))
     rows: list[dict[str, Any]] = []
     # Minimal pairs with rich unambiguous context
@@ -510,7 +533,12 @@ def generate_en_guard_rows(
                 rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 1, "is_guard": False})
                 continue
         w = rng.choice(gw_list)
-        ctx = rng.choice(templates)[0]
+        if w in casual_slang:
+            ctx = rng.choice(casual_templates)
+        elif w in place_food:
+            ctx = rng.choice(place_templates)
+        else:
+            ctx = rng.choice(tech_templates)
         rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 6, "is_guard": True})
     return rows
 
@@ -560,11 +588,15 @@ class HFShardUploader:
             self.api.create_repo(repo_id=self.repo_id, repo_type="dataset", private=True, exist_ok=True)
             self.existing_files = set(self.api.list_repo_files(repo_id=self.repo_id, repo_type="dataset"))
 
+        self.overwrite = False
+
     def remote_path(self, rel: str) -> str:
         rel = rel.lstrip("/")
         return f"{self.path_prefix}/{rel}" if self.path_prefix else rel
 
     def already_exists(self, rel: str) -> bool:
+        if self.overwrite:
+            return False
         rp = self.remote_path(rel)
         if self.dry_run_dir is not None:
             return (self.dry_run_dir / rp).exists()
@@ -647,7 +679,7 @@ def run_build(args: argparse.Namespace) -> None:
         val_en_n = 500
         val_ro_n = 500
         rank_docs = 500
-        cap_scale = 0.002
+        cap_scale = en_target / 30_000_000
         path_prefix = args.path_prefix or "smoke"
     elif args.mode == "pilot":
         en_target = 300_000
@@ -656,7 +688,7 @@ def run_build(args: argparse.Namespace) -> None:
         val_en_n = 5_000
         val_ro_n = 5_000
         rank_docs = 30_000
-        cap_scale = 0.01
+        cap_scale = en_target / 30_000_000
         path_prefix = args.path_prefix or "pilot"
     else:  # full
         en_target = 30_000_000
@@ -676,6 +708,7 @@ def run_build(args: argparse.Namespace) -> None:
             dry_run_dir=Path(args.dry_run_dir) if args.dry_run_dir else None,
             batch_size=args.batch_commit_size,
         )
+        uploader.overwrite = bool(args.overwrite)
 
         # 1. Register Gold 600 + External eval sets into LeakGuard FIRST
         leak_guard = EvalLeakGuard()
@@ -734,7 +767,7 @@ def run_build(args: argparse.Namespace) -> None:
                     if leak_guard.is_en_leaked(ctx, w):
                         continue
                     val_word_counts[w] += 1
-                    _, tier = compute_en_word_cap(en_ranks.get(w, 150_000), scale=1.0)
+                    _, tier, _ = compute_en_word_cap(en_ranks.get(w, 150_000), scale=1.0)
                     val_en_rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": tier, "is_guard": False})
                     if len(val_en_rows) >= val_en_n:
                         break
@@ -790,8 +823,8 @@ def run_build(args: argparse.Namespace) -> None:
                 ctx = normalize_en_left_context(f"i want to {rng.choice(vocab_list[:500])}")
                 if leak_guard.is_en_leaked(ctx, w):
                     continue
-                cap, tier = en_caps.get(w, (30, 6))
-                if en_counts[w] >= cap:
+                cap, tier, p_keep = en_caps.get(w, (30, 6, 1.0))
+                if en_counts[w] >= cap or (p_keep < 1.0 and rng.random() > p_keep):
                     continue
                 en_counts[w] += 1
                 en_buf.append({"left_ctx": ctx, "word": w, "source": SRC_EN_FINEWEB, "freq_tier": tier, "is_guard": False})
@@ -819,8 +852,8 @@ def run_build(args: argparse.Namespace) -> None:
                     if en_written + len(en_buf) >= en_target or src_added >= src_limit:
                         break
                     for ctx, w in extract_en_pairs_from_text(doc, clean_en_vocab):
-                        cap, tier = en_caps.get(w, (30, 6))
-                        if en_counts[w] >= cap:
+                        cap, tier, p_keep = en_caps.get(w, (30, 6, 1.0))
+                        if en_counts[w] >= cap or (p_keep < 1.0 and rng.random() > p_keep):
                             continue
                         if leak_guard.is_en_leaked(ctx, w):
                             continue
@@ -1021,6 +1054,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--offline-synth-smoke", action="store_true", help="Offline synthetic smoke test (no HF download)")
     p.add_argument("--workers", type=int, default=max(2, min(8, os.cpu_count() or 2)))
     p.add_argument("--batch-commit-size", type=int, default=8)
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing shards on HF instead of skipping")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
