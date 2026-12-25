@@ -238,11 +238,17 @@ def _inject_single_omission(
             pos = rng.choice(vowel_idxs)
             return s[:pos] + s[pos + 1 :]
 
-    # 4) Internal (or guarded trailing) omission
+    # 4) Internal (or guarded trailing) omission (never drop apostrophe from possessive `'s` into plural `s`!)
     hi = n - 1 if allow_trailing else n - 2
     if hi < 1:
         return None
-    pos = rng.randint(1, hi)
+    valid_pos = [
+        i for i in range(1, hi + 1)
+        if not (not is_romaji and s[i] == "'" and s.replace("'", "") not in UNAMBIGUOUS_CONTRACTION_DROPS)
+    ]
+    if not valid_pos:
+        return None
+    pos = rng.choice(valid_pos)
     return s[:pos] + s[pos + 1 :]
 
 

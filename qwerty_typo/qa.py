@@ -49,6 +49,54 @@ def _pair_hash(a: str, b: str = "") -> bytes:
     return hashlib.blake2b(f"{a}\t{b}".encode("utf-8"), digest_size=12).digest()
 
 
+def is_valid_sha256_hex(val: Any) -> bool:
+    """Return True iff `val` is a non-empty 64-char hex SHA-256 string."""
+    return (
+        isinstance(val, str)
+        and len(val) == 64
+        and all(ch in "0123456789abcdef" for ch in val.lower())
+    )
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_manifest_entry(
+    rel: str,
+    local_path: Path,
+    manifest_files: dict[str, Any],
+    checksum_failures: list[str],
+    verified_files: set[str],
+) -> None:
+    """Strictly verify a file against MANIFEST.json: requires valid 64-hex sha256 AND matching byte size.
+
+    Missing, null, empty, or malformed sha256 ALWAYS fails (NEVER silently marks a file verified!).
+    """
+    entry = manifest_files.get(rel)
+    if not isinstance(entry, dict):
+        checksum_failures.append(f"{rel}:missing_manifest_entry")
+        return
+    expected_sha = entry.get("sha256")
+    if not is_valid_sha256_hex(expected_sha):
+        checksum_failures.append(f"{rel}:missing_or_invalid_sha256")
+        return
+    expected_bytes = entry.get("bytes")
+    actual_bytes = local_path.stat().st_size
+    if not isinstance(expected_bytes, int) or expected_bytes <= 0 or actual_bytes != expected_bytes:
+        checksum_failures.append(f"{rel}:size_mismatch({actual_bytes}!={expected_bytes})")
+        return
+    actual_sha = sha256_file(local_path)
+    if actual_sha != expected_sha.lower():
+        checksum_failures.append(f"{rel}:sha256_mismatch")
+        return
+    verified_files.add(rel)
+
+
 def _reservoir_push(buf: list[Any], item: Any, seen_n: int, cap: int, rng: random.Random) -> None:
     if len(buf) < cap:
         buf.append(item)
@@ -387,11 +435,12 @@ def run_qa_audit_on_iterables(
         "failed": parity_fail,
     }
 
-    # --- Gate 7: Quantitative Conflict, Ambiguity & Input-Level Generated-Eval Overlap Audit ---
-    # For smoke (<=9k) and pilot (<=450k), audits 100% of ALL rows (`full_dynamic_audit=True`).
+    # --- Gate 7: Multi-Draw Full-Corpus Conflict, Ambiguity & Input-Level Generated-Eval Overlap Audit ---
+    # For smoke (<=9k): 8x draws across 100% of rows; for pilot (450k): 4x multi-draw across 100% of ALL
+    # 300k EN (1.2M trajectories) + 150k RO (600k trajectories) to expose multi-pattern collisions!
     en_groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     en_pool = en_reservoir[: min(trajectory_pool_cap, len(en_reservoir))]
-    en_draws = 1 if len(en_pool) >= 50_000 else max(1, min(8, 60_000 // max(1, len(en_pool))))
+    en_draws = 4 if len(en_pool) >= 50_000 else max(4, min(8, 60_000 // max(1, len(en_pool))))
     en_gen_checked = 0
     for _ in range(en_draws):
         for r in en_pool:
@@ -424,7 +473,7 @@ def run_qa_audit_on_iterables(
 
     ro_groups: dict[str, Counter[str]] = defaultdict(Counter)
     ro_pool = ro_reservoir[: min(trajectory_pool_cap, len(ro_reservoir))]
-    ro_draws = 1 if len(ro_pool) >= 50_000 else max(1, min(8, 60_000 // max(1, len(ro_pool))))
+    ro_draws = 4 if len(ro_pool) >= 50_000 else max(4, min(8, 60_000 // max(1, len(ro_pool))))
     ro_gen_checked = 0
     for _ in range(ro_draws):
         for r in ro_pool:
@@ -501,7 +550,7 @@ def run_qa_audit_on_iterables(
         and ro_total_grp > 0
         and short_en_count <= 55
         and en_ambig_rate <= 0.0002
-        and en_conflict_rate <= 0.0025
+        and en_conflict_rate <= 0.0020
         and en_max_tgts <= 5
         and ro_ambig_rate <= 0.0002
         and ro_true_conflict_rate <= 0.0005
@@ -511,8 +560,10 @@ def run_qa_audit_on_iterables(
         "full_dynamic_audit": (len(en_pool) == en_total and len(ro_pool) == ro_total),
         "en_rows_audited_dynamic": len(en_pool),
         "en_dynamic_coverage": en_dyn_cov,
+        "en_dynamic_draws": en_draws,
         "ro_rows_audited_dynamic": len(ro_pool),
         "ro_dynamic_coverage": ro_dyn_cov,
+        "ro_dynamic_draws": ro_draws,
         "scowl_short_words_le2": short_en_count,
         "en_unique_inputs": en_total_grp,
         "en_conflict_groups": en_conflict_grp,

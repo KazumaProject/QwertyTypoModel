@@ -208,6 +208,38 @@ def main() -> None:
     assert not empty_rep["all_passed"], "Empty corpus must NEVER pass QA!"
     assert not empty_rep["gates"]["gate0_completeness"]["passed"], "Gate 0 must FAIL on 0 rows!"
     print("[8] Gate 0 Completeness rejection on 0-row / underfilled corpus: PASSED")
+
+    # Strict MANIFEST SHA-256 verification MUST fail on missing/empty/null/malformed sha256 or size mismatch!
+    import hashlib
+    import tempfile
+    from qwerty_typo.qa import verify_manifest_entry as _verify_manifest_entry
+
+    with tempfile.NamedTemporaryFile(delete=True) as tf:
+        tf.write(b"sumire_qwerty_manifest_test")
+        tf.flush()
+        p = Path(tf.name)
+        good_sha = hashlib.sha256(b"sumire_qwerty_manifest_test").hexdigest()
+        good_sz = p.stat().st_size
+
+        # Valid entry -> passes
+        fails, ok = [], set()
+        _verify_manifest_entry("en_train/shard_0000.parquet", p, {"en_train/shard_0000.parquet": {"sha256": good_sha, "bytes": good_sz}}, fails, ok)
+        assert not fails and "en_train/shard_0000.parquet" in ok
+
+        # Missing sha256, empty sha256, None sha256, short sha256, wrong size -> ALL MUST FAIL!
+        bad_cases = [
+            {"bytes": good_sz},
+            {"sha256": "", "bytes": good_sz},
+            {"sha256": None, "bytes": good_sz},
+            {"sha256": "deadbeef", "bytes": good_sz},
+            {"sha256": good_sha, "bytes": good_sz + 1},
+            {"sha256": "0" * 64, "bytes": good_sz},
+        ]
+        for idx, meta in enumerate(bad_cases):
+            fails, ok = [], set()
+            _verify_manifest_entry("en_train/shard_0000.parquet", p, {"en_train/shard_0000.parquet": meta}, fails, ok)
+            assert fails and "en_train/shard_0000.parquet" not in ok, f"Bad manifest case #{idx} wrongly verified: {meta}"
+    print("[9] Strict MANIFEST SHA-256 & size check (rejects missing/empty/null/malformed sha256): PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 

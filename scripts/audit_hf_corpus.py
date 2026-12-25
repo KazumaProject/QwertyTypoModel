@@ -30,7 +30,11 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from qwerty_typo.qa import run_qa_audit_on_iterables
+from qwerty_typo.qa import (
+    is_valid_sha256_hex as _is_valid_sha256_hex,
+    run_qa_audit_on_iterables,
+    verify_manifest_entry as _verify_manifest_entry,
+)
 
 # Hard non-negotiable minimum floors per build mode (cannot be bypassed by a forged/missing manifest!)
 MODE_MIN_FLOORS: dict[str, dict[str, int]] = {
@@ -38,14 +42,6 @@ MODE_MIN_FLOORS: dict[str, dict[str, int]] = {
     "pilot": {"en_rows": 300_000, "ro_rows": 150_000, "val_en_rows": 5_000, "val_ro_rows": 5_000},
     "full": {"en_rows": 30_000_000, "ro_rows": 15_000_000, "val_en_rows": 20_000, "val_ro_rows": 20_000},
 }
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _stream_hf_parquet_shards(
@@ -56,18 +52,15 @@ def _stream_hf_parquet_shards(
     manifest_files: dict[str, dict[str, Any]],
     checksum_failures: list[str],
     verified_files: set[str],
+    enforce_manifest: bool = True,
 ) -> Iterator[dict[str, Any]]:
     pfx = f"{prefix}/" if prefix else ""
     for sf in shard_paths:
         lp = Path(hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=sf, local_dir=str(tmp_dir)))
         try:
             rel = sf[len(pfx) :] if pfx and sf.startswith(pfx) else sf
-            if rel in manifest_files:
-                expected_sha = manifest_files[rel].get("sha256")
-                if expected_sha and _sha256_file(lp) != expected_sha:
-                    checksum_failures.append(rel)
-                else:
-                    verified_files.add(rel)
+            if enforce_manifest:
+                _verify_manifest_entry(rel, lp, manifest_files, checksum_failures, verified_files)
             tbl = pq.read_table(lp)
             for row in tbl.to_pylist():
                 yield row
@@ -166,25 +159,26 @@ def main() -> None:
         unexpected_extra_parquet: list[str] = []
 
         if manifest:
-            for rel in sorted(manifest_files):
+            for rel, meta in sorted(manifest_files.items()):
                 if f"{pfx}{rel}" not in files_set:
                     missing_manifest_files.append(rel)
+                elif not isinstance(meta, dict) or not _is_valid_sha256_hex(meta.get("sha256")):
+                    checksum_failures.append(f"{rel}:missing_or_invalid_sha256")
             expected_rel_set = set(manifest_files.keys()) | {"MANIFEST.json"}
             for f in files:
                 if f.startswith(pfx) and f.endswith(".parquet"):
                     rel = f[len(pfx) :]
                     if rel not in expected_rel_set:
                         unexpected_extra_parquet.append(rel)
-            # Verify SHA-256 of ALL non-parquet files in MANIFEST.json too (eval/*.jsonl, meta/*.json, NOTICE, audit/*.json)
-            for rel, meta in sorted(manifest_files.items()):
+            # Verify SHA-256 + byte size of ALL non-parquet files in MANIFEST.json too
+            for rel in sorted(manifest_files):
                 if rel.endswith(".parquet") or rel in missing_manifest_files:
+                    continue
+                if any(cf.startswith(f"{rel}:") for cf in checksum_failures):
                     continue
                 lp = Path(hf_hub_download(repo_id=args.hf_repo, repo_type="dataset", filename=f"{pfx}{rel}", local_dir=str(tmp_dir)))
                 try:
-                    if meta.get("sha256") and _sha256_file(lp) != meta["sha256"]:
-                        checksum_failures.append(rel)
-                    else:
-                        verified_files.add(rel)
+                    _verify_manifest_entry(rel, lp, manifest_files, checksum_failures, verified_files)
                 finally:
                     lp.unlink(missing_ok=True)
 
@@ -193,11 +187,8 @@ def main() -> None:
         if val_en_file in files_set:
             lp = Path(hf_hub_download(repo_id=args.hf_repo, repo_type="dataset", filename=val_en_file, local_dir=str(tmp_dir)))
             try:
-                if "eval/val_en.parquet" in manifest_files:
-                    if _sha256_file(lp) != manifest_files["eval/val_en.parquet"].get("sha256"):
-                        checksum_failures.append("eval/val_en.parquet")
-                    else:
-                        verified_files.add("eval/val_en.parquet")
+                if manifest:
+                    _verify_manifest_entry("eval/val_en.parquet", lp, manifest_files, checksum_failures, verified_files)
                 val_en_rows = pq.read_table(lp).to_pylist()
             finally:
                 lp.unlink(missing_ok=True)
@@ -207,21 +198,20 @@ def main() -> None:
         if val_ro_file in files_set:
             lp = Path(hf_hub_download(repo_id=args.hf_repo, repo_type="dataset", filename=val_ro_file, local_dir=str(tmp_dir)))
             try:
-                if "eval/val_ro.parquet" in manifest_files:
-                    if _sha256_file(lp) != manifest_files["eval/val_ro.parquet"].get("sha256"):
-                        checksum_failures.append("eval/val_ro.parquet")
-                    else:
-                        verified_files.add("eval/val_ro.parquet")
+                if manifest:
+                    _verify_manifest_entry("eval/val_ro.parquet", lp, manifest_files, checksum_failures, verified_files)
                 val_ro_rows = pq.read_table(lp).to_pylist()
             finally:
                 lp.unlink(missing_ok=True)
 
         report = run_qa_audit_on_iterables(
             en_rows_iter=_stream_hf_parquet_shards(
-                args.hf_repo, en_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files
+                args.hf_repo, en_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files,
+                enforce_manifest=bool(manifest),
             ),
             ro_rows_iter=_stream_hf_parquet_shards(
-                args.hf_repo, ro_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files
+                args.hf_repo, ro_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files,
+                enforce_manifest=bool(manifest),
             ),
             val_en_rows=val_en_rows or None,
             val_ro_rows=val_ro_rows or None,
