@@ -552,35 +552,36 @@ def generate_en_guard_rows(
         ("check_the", "weather"), ("nice", "weather"), ("bad", "weather"),
         ("know", "whether"), ("ask", "whether"), ("unsure", "whether"),
     ]
-    for _ in range(target_n):
-        if rng.random() < 0.30:
-            ctx, w = rng.choice(mp_contexts)
-            if w in clean_en_vocab:
-                rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 1, "is_guard": False})
-                continue
-        w = rng.choice(gw_list)
-        if w in casual_slang:
-            ctx = rng.choice(casual_templates)
-        elif w in place_food:
-            ctx = rng.choice(place_templates)
-        else:
-            ctx = rng.choice(tech_templates)
-        rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 6, "is_guard": True})
-    return rows
+    rows: list[dict[str, Any]] = []
+    # Deterministically enumerate unique guard combinations (O(unique), instant even in full 45M mode!)
+    for ctx, w in mp_contexts:
+        if w in clean_en_vocab:
+            rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 1, "is_guard": False})
+    for w in gw_list:
+        templates = casual_templates if w in casual_slang else (place_templates if w in place_food else tech_templates)
+        for ctx in templates:
+            rows.append({"left_ctx": ctx, "word": w, "source": SRC_EN_GUARD, "freq_tier": 6, "is_guard": True})
+    rng.shuffle(rows)
+    return rows[:target_n]
 
 
 def generate_ro_guard_rows(target_n: int, rng: random.Random) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for _ in range(target_n):
-        tmpl = rng.choice(JA_GUARD_TEMPLATES)
+    for tmpl in JA_GUARD_TEMPLATES:
         if "{name}" in tmpl:
-            kana = tmpl.format(name=rng.choice(JA_PROPER_NOUN_SURNAMES))
+            for name in JA_PROPER_NOUN_SURNAMES:
+                kana = tmpl.format(name=name)
+                kl = len(kana)
+                bucket = 0 if kl <= 6 else (1 if kl <= 15 else 2)
+                rows.append({"kana": kana, "source": SRC_RO_GUARD, "len_bucket": bucket, "is_guard": True})
         else:
-            kana = tmpl.format(place=rng.choice(JA_PROPER_NOUN_PLACES))
-        kl = len(kana)
-        bucket = 0 if kl <= 6 else (1 if kl <= 15 else 2)
-        rows.append({"kana": kana, "source": SRC_RO_GUARD, "len_bucket": bucket, "is_guard": True})
-    return rows
+            for place in JA_PROPER_NOUN_PLACES:
+                kana = tmpl.format(place=place)
+                kl = len(kana)
+                bucket = 0 if kl <= 6 else (1 if kl <= 15 else 2)
+                rows.append({"kana": kana, "source": SRC_RO_GUARD, "len_bucket": bucket, "is_guard": True})
+    rng.shuffle(rows)
+    return rows[:target_n]
 
 
 # ---------------------------------------------------------------------------
@@ -1130,7 +1131,7 @@ def run_build(args: argparse.Namespace) -> None:
             ro_guard_rows = generate_ro_guard_rows(ro_guard_target, rng)
 
             # 5a. Val RO using file 0 ONLY (physically disjoint from Train files 1+!)
-            val_ro_stream = _iter_hf_parquet_uris(fineweb_ja_uris[:1], "text", max_docs=10_000, skip_docs=0)
+            val_ro_stream = _iter_hf_parquet_uris(fineweb_ja_uris[:1], "text", max_docs=50_000, skip_docs=0)
 
             def _on_val_ro_slices(slice_list: list[tuple[str, int]]) -> bool:
                 for kana, bkt in slice_list:

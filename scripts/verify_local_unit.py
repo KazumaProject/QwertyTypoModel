@@ -33,16 +33,18 @@ if str(REPO_ROOT) not in sys.path:
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
 from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
 from qwerty_typo.noise import generate_en_sample, generate_ro_sample
-from qwerty_typo.qa import run_qa_audit_on_records
-from qwerty_typo.resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon
+from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_records
+from qwerty_typo.resources import KNOWN_EN_MISSPELLINGS_DENY, compute_en_word_cap, load_en_clean_lexicon
 from qwerty_typo.romaji import kana_to_romaji, romaji_to_kana
 from qwerty_typo.vocab import (
     CHAR_VOCAB,
+    EDIT_TARGET_SET,
     TAG_VOCAB,
     apply_qwerty_tags,
     decompose_to_passes,
     encode_en_input,
     encode_ro_input,
+    is_valid_en_word,
     normalize_en_left_context,
 )
 
@@ -90,18 +92,28 @@ def main() -> None:
             ro = kana_to_romaji(k, profile=profile, rng=rng)
             back = romaji_to_kana(ro)
             assert back == k, f"Romaji roundtrip mismatch ({profile}): {k} -> {ro} -> {back}"
-    print(f"[3] Romaji multi-profile round-trip ({len(test_kanas)*4} cases): PASSED")
+        for ch in sorted(HIRAGANA_AND_LONG):
+            ro = kana_to_romaji(ch, profile=profile, rng=rng)
+            assert all(c in EDIT_TARGET_SET for c in ro) and romaji_to_kana(ro) == ch, f"HIRAGANA_AND_LONG fail: {ch!r} -> {ro!r}"
+    print(f"[3] Romaji multi-profile round-trip ({len(test_kanas)*4} phrases + all {len(HIRAGANA_AND_LONG)} kana): PASSED")
 
     # SCOWL lexicon check
     clean_vocab, _, _ = load_en_clean_lexicon()
     assert len(clean_vocab) > 100_000, f"Unexpectedly small SCOWL lexicon: {len(clean_vocab)}"
+    assert all(is_valid_en_word(w) for w in clean_vocab), "Invalid word leaked into clean_vocab!"
     overlap_deny = clean_vocab & KNOWN_EN_MISSPELLINGS_DENY
     assert not overlap_deny, f"Misspellings leaked into clean_vocab: {overlap_deny}"
     short_words = [w for w in clean_vocab if len(w) <= 2]
     assert len(short_words) <= 55, f"Too many junk <=2-char words in clean_vocab: {len(short_words)}"
     for must_have in ("the", "definitely", "tomorrow", "don't", "can't", "schedule", "sumire", "kotlin"):
         assert must_have in clean_vocab, f"Missing expected clean word: {must_have}"
-    print(f"[4] Clean EN lexicon: {len(clean_vocab):,} words (<=2ch={len(short_words)}), 0 deny-list hits: PASSED")
+    # Verify EN cap headroom for pilot 300k and full 30M (must exceed target with top100 <= 12%)
+    for target, scale in ((300_000, 0.01), (30_000_000, 1.0)):
+        top100 = sum(compute_en_word_cap(r, scale=scale)[0] for r in range(1, 101))
+        top30k = sum(compute_en_word_cap(r, scale=scale)[0] for r in range(1, 30_001))
+        assert top100 / target <= 0.12, f"Top-100 cap too high: {top100}/{target}"
+        assert top30k >= target * 1.3, f"Top-30k cap underfilled for target={target}: {top30k}"
+    print(f"[4] Clean EN lexicon: {len(clean_vocab):,} valid words (<=2ch={len(short_words)}), cap headroom OK: PASSED")
 
     # Gold 600 check
     gold_en = build_gold_en_300()
@@ -120,7 +132,7 @@ def main() -> None:
     # Strict EvalLeakGuard verification across ALL 300 Gold EN + ALL 300 Gold RO!
     full_guard = build_eval_leak_guard(gold_en=gold_en, gold_ro=gold_ro)
     empty_ctx_gold_en = [g for g in gold_en if not g["left_ctx"]]
-    assert len(empty_ctx_gold_en) == 224, f"Expected 224 empty-ctx Gold EN cases, got {len(empty_ctx_gold_en)}"
+    assert len(empty_ctx_gold_en) == 225, f"Expected 225 empty-ctx Gold EN cases, got {len(empty_ctx_gold_en)}"
     for g in empty_ctx_gold_en:
         assert full_guard.is_en_leaked("", g["tgt"]), f"Empty-ctx Gold EN bypassed is_en_leaked: {g}"
         assert full_guard.is_en_sample_leaked("", g["src"], g["tgt"]), f"Empty-ctx Gold EN bypassed sample guard: {g}"
@@ -173,7 +185,7 @@ def main() -> None:
                 if len(sp.src) < len(sp.tgt) and len(rk) <= 2:
                     assert not all(("\u3041" <= ch <= "\u3096") or ch == "ー" for ch in rk), f"Short RO omit: {sp}"
     print("[6] Dynamic noise & post-dropout leak stress test (20,000 samples, 0 leaks, 0 collisions): PASSED")
-    print("[7] EvalLeakGuard: ALL 224 empty-ctx Gold EN + ALL 25 Gold RO clean_prefix + post-dropout blocked: PASSED")
+    print("[7] EvalLeakGuard: ALL 225 empty-ctx Gold EN + ALL 25 Gold RO clean_prefix + post-dropout blocked: PASSED")
 
     # Gate 0 completeness MUST fail on empty or underfilled dataset!
     empty_rep = run_qa_audit_on_records([], [], expected_en_min=10, expected_ro_min=10)

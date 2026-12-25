@@ -230,8 +230,8 @@ _EN_SWAP: list[tuple[str, str, str]] = [
     ("", "questoin", "question"),
     ("", "improtant", "important"),
 ]
-# Fix context on ("", "form", "from") -> add left context so it's unambiguous
-_EN_SWAP[9] = ("he_came", "form", "from")
+# Replace placeholder with unique cross-hand transposition (avoiding dup with context minimal pair)
+_EN_SWAP[9] = ("", "otehr", "other")
 
 _EN_OMIT: list[tuple[str, str, str]] = [
     ("", "tomorow", "tomorrow"),
@@ -717,7 +717,7 @@ _RO_MULTI: list[tuple[str, str]] = [
     ("ko-hi-wonomj", "ko-hi-wonomu"),
     ("ra-mennwotabery", "ra-mennwotaberu"),
     ("ashitanoyoteowokakuninnsuru", "ashitanoyoteiwokakuninnsuru"),
-    ("konnnichihaa", "konnnichiha"),
+    ("konnncihihaa", "konnnichiha"),
     ("arigattpou", "arigatou"),
 ]
 _RO_MULTI[4] = ("dijpubu", "daijoubu")
@@ -741,6 +741,7 @@ def build_gold_en_300() -> list[dict[str, str]]:
         for left_ctx, src, tgt in items:
             rows.append({"mode": "en", "category": cat, "left_ctx": left_ctx, "src": src, "tgt": tgt})
     assert len(rows) == 300, f"Expected 300 EN gold cases, got {len(rows)}"
+    assert len({(r["left_ctx"], r["src"], r["tgt"]) for r in rows}) == 300, "Duplicate EN gold case detected"
     return rows
 
 
@@ -761,6 +762,7 @@ def build_gold_ro_300() -> list[dict[str, str]]:
         for src, tgt in items:
             rows.append({"mode": "ro", "category": cat, "left_ctx": "", "src": src, "tgt": tgt})
     assert len(rows) == 300, f"Expected 300 RO gold cases, got {len(rows)}"
+    assert len({(r["src"], r["tgt"]) for r in rows}) == 300, "Duplicate RO gold case detected"
     return rows
 
 

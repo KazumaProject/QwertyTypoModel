@@ -10,6 +10,8 @@ import gzip
 import json
 from pathlib import Path
 
+from .vocab import is_valid_en_word
+
 RESOURCES_DIR = Path(__file__).resolve().parent.parent / "resources"
 
 # Guaranteed blocklist of common web misspellings & apostrophe-dropped contractions
@@ -279,7 +281,7 @@ def load_en_clean_lexicon(resources_dir: Path = RESOURCES_DIR) -> tuple[frozense
     with gzip.open(scowl_path, "rt", encoding="utf-8") as f:
         for ln in f:
             w = ln.strip().lower()
-            if not w or w in blocked:
+            if not w or w in blocked or not is_valid_en_word(w):
                 continue
             if len(w) <= 2 and w not in VALID_EN_SHORT_WORDS:
                 continue
@@ -289,14 +291,14 @@ def load_en_clean_lexicon(resources_dir: Path = RESOURCES_DIR) -> tuple[frozense
     contractions: dict[str, str] = manual.get("contractions", {})
     for w in manual.get("extra_words", []):
         wl = w.lower()
-        if not wl or wl in blocked:
+        if not wl or wl in blocked or not is_valid_en_word(wl):
             continue
         if len(wl) <= 2 and wl not in VALID_EN_SHORT_WORDS:
             continue
         words.add(wl)
     guard_words = frozenset(
         w.lower() for w in manual.get("guard_words", [])
-        if w and (len(w) > 2 or w.lower() in VALID_EN_SHORT_WORDS)
+        if w and is_valid_en_word(w.lower()) and (len(w) > 2 or w.lower() in VALID_EN_SHORT_WORDS)
     )
     return frozenset(words), contractions, guard_words
 
@@ -305,22 +307,22 @@ def compute_en_word_cap(rank: int, scale: float = 1.0) -> tuple[int, int, float]
     """Return `(max_cap, freq_tier, p_keep)` for English rank `rank` (1-indexed).
 
     Combines hard per-word `max_cap` with online Zipf probabilistic subsampling `p_keep`
-    so EVERY shard (from shard 0 to shard 59, and in smoke/pilot/full) maintains balanced
-    Top-100 share (~7-11%) and uniform long-tail representation.
+    so EVERY shard (smoke, pilot 300k, and full 30M) fills smoothly with >1.4x Top-30k
+    capacity headroom while strictly keeping Top-100 share <= 10.0% (below Gate 3's 15% cap).
     """
     if rank <= 100:
-        cap, tier, p_keep = 18_000, 0, 0.06
+        cap, tier, p_keep = 30_000, 0, 0.06
     elif rank <= 1_000:
-        cap, tier, p_keep = 4_500, 1, 0.30
+        cap, tier, p_keep = 8_000, 1, 0.30
     elif rank <= 5_000:
-        cap, tier, p_keep = 1_800, 2, 0.70
+        cap, tier, p_keep = 3_200, 2, 0.70
     elif rank <= 15_000:
-        cap, tier, p_keep = 600, 3, 1.00
+        cap, tier, p_keep = 1_200, 3, 1.00
     elif rank <= 30_000:
-        cap, tier, p_keep = 250, 4, 1.00
+        cap, tier, p_keep = 500, 4, 1.00
     elif rank <= 80_000:
-        cap, tier, p_keep = 80, 5, 1.00
+        cap, tier, p_keep = 150, 5, 1.00
     else:
-        cap, tier, p_keep = 30, 6, 1.00
+        cap, tier, p_keep = 50, 6, 1.00
     scaled = max(1, int(round(cap * scale)))
     return scaled, tier, p_keep

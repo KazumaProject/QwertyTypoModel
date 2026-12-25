@@ -49,7 +49,7 @@ def build_notebook() -> dict:
                 "# Sumire QWERTY English & Romaji Corpus Builder (HF-Native, Zero Local SSD)",
                 "",
                 "- **Strict Permissive Licenses ONLY**: SCOWL-70 (US/GB/CA, no AU — HPND), FineWeb / FineWeb-2 `jpn_Jpan` (ODC-By 1.0), OpenAssistant `oasst2` / `llm-jp/oasst2-33k-ja` (Apache-2.0), SudachiDict core (Apache-2.0), Curated Guard (CC0-1.0).",
-                "- **Atomic QA-Before-Publish**: Builds into local `/tmp` (or isolated `_staging/` for `full`), runs **100% full-corpus 8-Gate QA** (including Gate 0 completeness, ALL 300 Gold EN incl. 224 empty-ctx, ALL 300 Gold RO incl. 25 clean_prefix, post-dropout generated eval overlap = 0), and publishes atomically to HF **ONLY if all 8 gates PASS**.",
+                "- **Atomic QA-Before-Publish**: Builds into local `/tmp` (or isolated `_staging/` for `full`), runs **100% full-corpus 8-Gate QA** (including Gate 0 completeness, ALL 300 Gold EN incl. 225 empty-ctx, ALL 300 Gold RO incl. 25 clean_prefix, post-dropout generated eval overlap = 0), and publishes atomically to HF **ONLY if all 8 gates PASS**.",
                 "- **No Mixed Shards**: Refuses to mix into an existing prefix unless `OVERWRITE = True` (which atomically replaces obsolete files in one commit after QA passes).",
                 "- **Workflow**: Run `MODE = 'pilot'` (1% = 300k EN + 150k RO) first -> verify 100% 8-Gate PASS -> train diagnostic model & evaluate on **real human typo benchmarks** (GitHub Typo / Aalto 37k / JFLEG / JWTD v2 + official AJIMEE v1/v2 & Anthy + Sumire real mobile keylog) -> switch to `MODE = 'full'` (30M EN + 15M RO).",
                 "- **Recommended Runtime**: Colab **CPU High-RAM** (~0.3 CU/h, 8-12 vCPU). GPU is NOT needed for corpus building.",

@@ -33,13 +33,15 @@ from .resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
     CHAR_TO_ID,
+    EDIT_TARGET_SET,
     apply_qwerty_tags,
     is_valid_en_word,
     normalize_en_left_context,
 )
 
+# Standard hiragana (U+3041..U+3094, excluding untranslatable small ka/ke U+3095 ゕ / U+3096 ゖ) + prolonged mark
 HIRAGANA_AND_LONG = frozenset(
-    [chr(c) for c in range(0x3041, 0x3097)] + ["ー"]
+    [chr(c) for c in range(0x3041, 0x3095)] + ["ー"]
 )
 
 
@@ -162,7 +164,7 @@ def run_qa_audit_on_iterables(
             ro_bad_chars += 1
         else:
             ro = kana_to_romaji(k, profile="hepburn", rng=rng)
-            if romaji_to_kana(ro) != k:
+            if any(ch not in EDIT_TARGET_SET for ch in ro) or romaji_to_kana(ro) != k:
                 ro_roundtrip_fail += 1
             for pat in archaic_patterns:
                 if pat == "こんにち" and "こんにちは" in k:
@@ -192,6 +194,17 @@ def run_qa_audit_on_iterables(
         else 0
     )
     val_ro_dups = val_ro_n - len({r["kana"] for r in val_ro_rows}) if val_ro_rows else 0
+    gold_only_guard = build_eval_leak_guard(gold_en=gold_en, gold_ro=gold_ro)
+    val_en_vs_gold_leaks = (
+        sum(1 for r in val_en_rows if gold_only_guard.is_en_leaked(r.get("left_ctx", ""), r.get("word") or r["tgt"]))
+        if val_en_rows
+        else 0
+    )
+    val_ro_vs_gold_leaks = (
+        sum(1 for r in val_ro_rows if gold_only_guard.is_ro_leaked(r["kana"]))
+        if val_ro_rows
+        else 0
+    )
 
     report: dict[str, Any] = {
         "counts": {
@@ -438,6 +451,8 @@ def run_qa_audit_on_iterables(
         and ro_dups == 0
         and val_en_dups == 0
         and val_ro_dups == 0
+        and val_en_vs_gold_leaks == 0
+        and val_ro_vs_gold_leaks == 0
         and gen_en_eval_overlap == 0
         and gen_ro_eval_overlap == 0
     )
@@ -447,6 +462,8 @@ def run_qa_audit_on_iterables(
         "gold_ro_registered": len(gold_ro),
         "en_leaks": en_leaks,
         "ro_leaks": ro_leaks,
+        "val_en_vs_gold_leaks": val_en_vs_gold_leaks,
+        "val_ro_vs_gold_leaks": val_ro_vs_gold_leaks,
         "en_duplicates": en_dups,
         "ro_duplicates": ro_dups,
         "val_en_duplicates": val_en_dups,
