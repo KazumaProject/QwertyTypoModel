@@ -224,8 +224,8 @@ def load_corpus_split(
     train_leak_guard = build_eval_leak_guard(
         gold_en=gold_en,
         gold_ro=gold_ro,
-        val_en=val_en_rows,
-        val_ro=val_ro_rows,
+        val_en_rows=val_en_rows,
+        val_ro_rows=val_ro_rows,
     )
 
     return CorpusSplitData(
@@ -304,6 +304,22 @@ class DynamicQwertyTrainDataset(Dataset):
                 leak_guard=self.leak_guard,
                 ambig_ctx_free_typos=self.ambig_ctx_free_typos,
             )
+            if not samples:
+                fb_ctx, fb_word, fb_guard = self.en_rows[(idx + 1) % self._n_en]
+                samples = generate_en_sample(
+                    word=fb_word,
+                    left_ctx=fb_ctx,
+                    rng=rng,
+                    high_freq_en_words=self.clean_en_vocab,
+                    en_prefix_set=self.en_prefix_set,
+                    is_guard=fb_guard,
+                    context_dropout_prob=self.context_dropout_prob,
+                    leak_guard=self.leak_guard,
+                    ambig_ctx_free_typos=self.ambig_ctx_free_typos,
+                )
+            if not samples:
+                ids, _, _ = safe_encode_input("en", "", "x")
+                return ids, [-100] * len(ids)
             sp = samples[0] if len(samples) == 1 else samples[rng.randrange(len(samples))]
             ids, edit_off, clipped = safe_encode_input("en", sp.left_ctx, sp.src)
             if clipped == sp.src and len(sp.tags) == len(clipped) + 1:
@@ -318,11 +334,25 @@ class DynamicQwertyTrainDataset(Dataset):
         samples = generate_ro_sample(
             kana=kana,
             rng=rng,
-            high_freq_kana=self.high_freq_kana,
+            high_freq_kana_words=self.high_freq_kana,
             ja_valid_words=self.ja_valid_words,
             is_guard=is_guard,
             leak_guard=self.leak_guard,
         )
+        if not samples:
+            # Fallback to another non-leaked row in the same dataset (never emit a leaked/empty sample)
+            fallback_kana, fallback_guard = self.ro_rows[(ro_idx + 1) % self._n_ro_raw]
+            samples = generate_ro_sample(
+                kana=fallback_kana,
+                rng=rng,
+                high_freq_kana_words=self.high_freq_kana,
+                ja_valid_words=self.ja_valid_words,
+                is_guard=fallback_guard,
+                leak_guard=self.leak_guard,
+            )
+        if not samples:
+            ids, _, _ = safe_encode_input("ro", "", "x")
+            return ids, [-100] * len(ids)
         sp = samples[0] if len(samples) == 1 else samples[rng.randrange(len(samples))]
         ids, edit_off, clipped = safe_encode_input("ro", "", sp.src)
         if clipped == sp.src and len(sp.tags) == len(clipped) + 1:
@@ -419,6 +449,8 @@ def build_deterministic_val_cases(
             leak_guard=gold_only_guard,
             ambig_ctx_free_typos=data.ambig_ctx_free_typos,
         )
+        if not samples:
+            continue
         # Reconstruct full end-to-end target (for 2-pass multi-edit, src=pass[0].src, tgt=pass[-1].tgt)
         first = samples[0]
         final_tgt = samples[-1].tgt
@@ -439,11 +471,13 @@ def build_deterministic_val_cases(
         samples = generate_ro_sample(
             kana=kana,
             rng=rng,
-            high_freq_kana=data.high_freq_kana,
+            high_freq_kana_words=data.high_freq_kana,
             ja_valid_words=data.ja_valid_words,
             is_guard=is_guard,
             leak_guard=gold_only_guard,
         )
+        if not samples:
+            continue
         first = samples[0]
         final_tgt = samples[-1].tgt
         # Assert roundtrip sanity on clean/noisy targets

@@ -450,7 +450,7 @@ def build_clean_safety_suite(
     seen_ro: set[str] = {c["src"] for c in ro_cases}
     for row in val_ro_rows[: max_words // 2]:
         kana = str(row["kana"])
-        for profile in ("hepburn", "kunrei", "mobile_mixed"):
+        for profile in ("hepburn", "kunrei", "mixed"):
             rm = kana_to_romaji(kana, profile=profile)
             if rm and rm not in seen_ro:
                 seen_ro.add(rm)
@@ -471,7 +471,7 @@ def _kana_chunks_to_clean_romaji_cases(
         for run in _RE_HIRAGANA_RUN.findall(hira):
             if len(run) < 2:
                 continue
-            for profile in ("hepburn", "kunrei", "mobile_mixed"):
+            for profile in ("hepburn", "kunrei", "mixed"):
                 rm = kana_to_romaji(run, profile=profile)
                 if not rm or len(rm) < 2 or len(rm) > 78:
                     continue
