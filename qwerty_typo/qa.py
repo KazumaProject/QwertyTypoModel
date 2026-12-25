@@ -407,6 +407,10 @@ def run_qa_audit_on_iterables(
             if len(sample_noisy_ro) < 60 and sp.src != sp.tgt:
                 sample_noisy_ro.append({"kana": row["kana"], "src": sp.src, "tgt": sp.tgt, "cat": sp.category})
 
+    # Check Gold EN benchmark itself contains 0 real-word auto-rewrite targets
+    gold_en_real_word_rewrites = sum(
+        1 for g in gold_en if g["src"] != g["tgt"] and g["src"] in clean_en_vocab
+    )
     gate4_pass = (
         n_en_test > 0
         and n_ro_test > 0
@@ -415,6 +419,7 @@ def run_qa_audit_on_iterables(
         and ctx_free_en_collision == 0
         and en_real_word_overcorrection == 0
         and ro_real_word_overcorrection == 0
+        and gold_en_real_word_rewrites == 0
     )
     report["gates"]["gate4_noise_roundtrip"] = {
         "passed": gate4_pass,
@@ -425,6 +430,7 @@ def run_qa_audit_on_iterables(
         "ctx_free_en_real_word_collision": ctx_free_en_collision,
         "en_real_word_overcorrection": en_real_word_overcorrection,
         "ro_real_word_overcorrection": ro_real_word_overcorrection,
+        "gold_en_real_word_rewrites": gold_en_real_word_rewrites,
         "en_category_counts": dict(en_cat_counts),
         "ro_category_counts": dict(ro_cat_counts),
     }

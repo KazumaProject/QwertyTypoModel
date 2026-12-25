@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from .resources import (
-    EN_CONTEXT_MINIMAL_PAIR_EDGES,
     UNAMBIGUOUS_CONTRACTION_DROPS,
     load_ja_common_words,
 )
@@ -180,13 +179,16 @@ def is_en_real_word_overcorrection(
     word: str,
     valid_en_words: frozenset[str],
 ) -> bool:
-    """Return True if `(eff_ctx, noisy) -> word` is an unsafe real-word-to-real-word over-correction.
+    """Return True if `(eff_ctx, noisy) -> word` would over-correct ANY valid real English word.
 
-    ALWAYS blocks arbitrary real-word swaps like `("i_like", "cars") -> "cats"` regardless of context length!
-    Permits real-word `noisy` ONLY for:
-      1. Unambiguous non-word contraction drops (`dont -> don't`, `cant -> can't`, ...), OR
-      2. Explicit curated syntactic minimal pairs (`from/form`, `there/their`, `then/than`, ...)
-         when `eff_ctx` has >= 2 words (`"_" in eff_ctx`).
+    STRICT ZERO-EXCEPTION REAL-WORD PROTECTION:
+    On a left-context-only real-time keyboard, even 2+ words of left context cannot disambiguate
+    paired natural inputs (`it is quiet` vs `it is quite [good]`, `i like cars` vs `i like cats`,
+    `i think their` vs `i think they're`). Therefore ANY `noisy in valid_en_words` (with `noisy != word`)
+    is unconditionally forbidden as a synthetic typo target!
+    Only non-word typos (including unambiguous non-word contractions like `dont -> don't`, none of
+    which are in `valid_en_words`) may be generated; left context is used to disambiguate non-word
+    typos (`fom -> from/form`, `thn -> than/then`) and preserve natural words (`$KEEP`).
     """
     if noisy == word:
         return False
@@ -197,12 +199,7 @@ def is_en_real_word_overcorrection(
     )
     if is_unambiguous_contraction:
         return False
-    if noisy not in valid_en_words:
-        return False
-    # `noisy` IS a valid English word! Allow ONLY curated syntactic minimal pairs with >= 2 words of context!
-    if eff_ctx and "_" in eff_ctx and (word, noisy) in EN_CONTEXT_MINIMAL_PAIR_EDGES:
-        return False
-    return True
+    return noisy in valid_en_words
 
 
 def is_ro_real_word_overcorrection(
@@ -539,12 +536,12 @@ def generate_en_sample(
 
         if not noisy or noisy == word or len(noisy) < 3:
             continue
-        # Rule B (Strict Real-word Over-Correction & Short-Prefix collision guard):
+        # Rule B (Strict Zero-Exception Real-Word Over-Correction & Short-Prefix collision guard):
         # 1) ALWAYS reject noisy strings colliding with ANY valid English word regardless of context length
-        #    (`("i_like", "cars") -> "cats"` is FORBIDDEN!), EXCEPT unambiguous contractions (`dont -> don't`)
-        #    or curated syntactic minimal pairs (`from/form`, `then/than`) with >= 2 words of context!
-        # 2) Reject short (<=6 char) noisy strings colliding with common Clean Prefixes (`cra`, `swe`, `fas`, `appr`, `comple`)
-        #    in weak/empty context (except high-freq typos `teh`/`helo`), and NEVER allow trailing-substring omissions.
+        #    (`it_is quiet -> quite`, `it_is quite -> quiet`, `i_like cars -> cats` are ALL FORBIDDEN!).
+        #    Only non-word typos & unambiguous non-word contractions (`dont -> don't`) are allowed.
+        # 2) Reject short (<=5 char anywhere, <=6 char in weak ctx) noisy strings colliding with Clean Prefixes
+        #    (`chees`, `clos`, `cra`, `swe`, `fas`, `appr`, `comple`), and NEVER allow trailing omissions.
         is_unambiguous_contraction = (
             "'" in word
             and word.replace("'", "") == noisy

@@ -63,9 +63,8 @@ KNOWN_EN_MISSPELLINGS_DENY = KNOWN_EN_MISSPELLINGS_DENY - {
     "principle", "shining", "trafficking", "caribbean", "wether", "calender"
 }
 
-# Strictly syntactically disambiguable English context-dependent minimal pairs.
-# ONLY these pairs are allowed to produce real-word -> real-word typos (and ONLY when left_ctx has >= 2 words!).
-# Arbitrary real-word pairs like (`cars`, `cats`) or (`book`, `look`) are ALWAYS forbidden!
+# Confusable English pairs used for balanced `$KEEP` preservation & context-disambiguated non-word typo training.
+# NOTE: Real-word -> real-word synthetic rewrites (e.g. `it_is quiet -> quite`) are STRICTLY FORBIDDEN!
 EN_MINIMAL_PAIRS: tuple[tuple[str, str], ...] = (
     ("from", "form"),
     ("there", "their"),
@@ -82,9 +81,6 @@ EN_MINIMAL_PAIRS: tuple[tuple[str, str], ...] = (
     ("weather", "whether"),
     ("here", "hear"),
     ("right", "write"),
-)
-EN_CONTEXT_MINIMAL_PAIR_EDGES: frozenset[tuple[str, str]] = frozenset(
-    pair for a, b in EN_MINIMAL_PAIRS for pair in ((a, b), (b, a))
 )
 
 # Modern Japanese smartphone IME reading overrides (eliminates Sudachi/UniDic archaic readings!)

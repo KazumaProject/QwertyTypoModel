@@ -152,7 +152,7 @@ def main() -> None:
     # Verify STRICT INPUT-LEVEL isolation: ANY target (even unrelated!) for ALL 300 Gold EN inputs is blocked!
     assert full_guard.is_en_sample_leaked("", "workd", "word"), "Input-level EN leak: workd -> word MUST be blocked!"
     assert full_guard.is_en_sample_leaked("in_the", "workd", "word"), "Global empty-ctx typo EN leak MUST be blocked!"
-    assert full_guard.is_en_sample_leaked("he_came", "form", "farm"), "Ctx input-level EN leak MUST be blocked!"
+    assert full_guard.is_en_sample_leaked("he_came", "fom", "farm"), "Ctx input-level EN leak MUST be blocked!"
     for g in gold_en:
         assert full_guard.is_en_leaked(g["left_ctx"], g["tgt"]), f"Gold EN bypassed is_en_leaked: {g}"
         assert full_guard.is_en_sample_leaked(g["left_ctx"], g["src"], g["tgt"]), f"Gold EN bypassed sample guard: {g}"
@@ -251,18 +251,45 @@ def main() -> None:
             assert fails and "en_train/shard_0000.parquet" not in ok, f"Bad manifest case #{idx} wrongly verified: {meta}"
     print("[9] Strict MANIFEST SHA-256 & size check (rejects missing/empty/null/malformed sha256): PASSED")
 
-    # [10] Strict Natural-Input Over-Correction Regression Guard (EN: i like cars -> cats; RO: watasihakau -> watasihakaku)
+    # [10] Strict Zero-Exception Natural-Input Over-Correction Guard
+    # (EN: it is quiet <-> it is quite, i like cars -> cats; RO: watasihakau -> watasihakaku)
     ja_words = load_ja_common_words()
     assert len(ja_words) >= 30_000, f"Expected bundled ja_common_words >= 30k, got {len(ja_words)}"
-    assert is_en_real_word_overcorrection("i_like", "cars", "cats", clean_vocab), "EN i_like cars->cats MUST be blocked!"
-    assert is_en_real_word_overcorrection("she_bought_a", "hat", "cat", clean_vocab), "EN hat->cat MUST be blocked!"
-    assert is_en_real_word_overcorrection("", "form", "from", clean_vocab), "Empty-ctx form->from MUST be blocked!"
-    assert not is_en_real_word_overcorrection("he_came", "form", "from", clean_vocab), "Rich-ctx minimal pair form->from allowed!"
-    assert not is_en_real_word_overcorrection("i", "dont", "don't", clean_vocab), "Contraction dont->don't allowed!"
+    for ctx, src, tgt in [
+        ("it_is", "quiet", "quite"),
+        ("it_is", "quite", "quiet"),
+        ("i_like", "cars", "cats"),
+        ("she_bought_a", "hat", "cat"),
+        ("he_came", "form", "from"),
+        ("", "form", "from"),
+        ("i_think", "their", "they're"),
+        ("i_think", "its", "it's"),
+    ]:
+        assert is_en_real_word_overcorrection(ctx, src, tgt, clean_vocab), (
+            f"EN real-word over-correction MUST be unconditionally blocked: ({ctx!r}, {src!r}->{tgt!r})"
+        )
+    assert not is_en_real_word_overcorrection("i", "dont", "don't", clean_vocab), "Non-word contraction dont->don't allowed!"
+    assert not is_en_real_word_overcorrection("he_came", "fom", "from", clean_vocab), "Non-word typo fom->from allowed!"
+    # Verify ALL noisy Gold EN 300 cases are strictly non-words (0 real-word auto-rewrite targets!)
+    for g in gold_en:
+        if g["src"] != g["tgt"]:
+            assert g["src"] not in clean_vocab, f"Gold EN noisy case has valid real-word src: {g}"
+    # Verify paired natural-input preservation ($KEEP) evaluation cases exist in Gold EN & Gold RO!
+    gold_en_clean_set = {(g["left_ctx"], g["src"], g["tgt"]) for g in gold_en if g["src"] == g["tgt"]}
+    for must_keep_en in [("it_is", "quiet", "quiet"), ("it_is", "quite", "quite"), ("i_like", "cars", "cars"), ("i_like", "cats", "cats")]:
+        assert must_keep_en in gold_en_clean_set, f"Missing paired EN $KEEP eval case: {must_keep_en}"
+    gold_ro_clean_set = {(g["src"], g["tgt"]) for g in gold_ro if g["src"] == g["tgt"]}
+    for must_keep_ro in [("watasihakau", "watasihakau"), ("watasihakaku", "watasihakaku"), ("honwonomu", "honwonomu"), ("honwoyomu", "honwoyomu")]:
+        assert must_keep_ro in gold_ro_clean_set, f"Missing paired RO $KEEP eval case: {must_keep_ro}"
+
     for _ in range(2_000):
         for sp in generate_en_sample("cats", "i_like", rng, clean_vocab, en_prefix, context_dropout_prob=0.0):
             assert sp.src != "cars", f"Over-correction generated: {sp}"
             assert not is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, clean_vocab), f"EN over-correction: {sp}"
+        for sp in generate_en_sample("quiet", "it_is", rng, clean_vocab, en_prefix, context_dropout_prob=0.0):
+            assert sp.src != "quite", f"Ambiguous over-correction it_is quite->quiet generated: {sp}"
+        for sp in generate_en_sample("quite", "it_is", rng, clean_vocab, en_prefix, context_dropout_prob=0.0):
+            assert sp.src != "quiet", f"Ambiguous over-correction it_is quiet->quite generated: {sp}"
 
     ro_traps = [
         ("わたしはかく", "わたしはかう"),
@@ -289,7 +316,7 @@ def main() -> None:
             assert nk != "わたしがかく", f"RO particle over-correction watasigakaku->watasihakaku generated: {sp}"
             if sp.src != sp.tgt:
                 assert not is_ro_real_word_overcorrection("わたしはかく", nk, ja_words), f"RO over-correction: {sp}"
-    print("[10] Strict Natural-Input Over-Correction Guard (EN cars->cats & RO watasihakau->watasihakaku blocked): PASSED")
+    print("[10] Strict Zero-Exception Over-Correction Guard (it_is quiet<->quite, cars->cats, watasihakau->watasihakaku): PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 
