@@ -16,7 +16,11 @@ import random
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from .resources import UNAMBIGUOUS_CONTRACTION_DROPS
+from .resources import (
+    EN_CONTEXT_MINIMAL_PAIR_EDGES,
+    UNAMBIGUOUS_CONTRACTION_DROPS,
+    load_ja_common_words,
+)
 from .romaji import kana_to_romaji, romaji_to_kana, sample_romaji_profile
 from .vocab import (
     EDIT_TARGET_SET,
@@ -161,6 +165,126 @@ _EN_COGNITIVE_RULES: tuple[tuple[str, str], ...] = (
 )
 
 _VOWELS = frozenset("aiueo")
+_RO_PARTICLES = frozenset("はがをにでともへの")
+_RO_AUX_PREFIXES = (
+    "です", "ます", "ました", "ません", "ない", "たい", "ている", "ていた",
+    "から", "まで", "けど", "ので", "のに", "こと", "もの",
+)
+_RO_AUX_HOMONYMS = frozenset({"ます", "です", "とう", "いい"})
+_HIRAGANA_VALID = frozenset([chr(c) for c in range(0x3041, 0x3095)] + ["ー"])
+
+
+def is_en_real_word_overcorrection(
+    eff_ctx: str,
+    noisy: str,
+    word: str,
+    valid_en_words: frozenset[str],
+) -> bool:
+    """Return True if `(eff_ctx, noisy) -> word` is an unsafe real-word-to-real-word over-correction.
+
+    ALWAYS blocks arbitrary real-word swaps like `("i_like", "cars") -> "cats"` regardless of context length!
+    Permits real-word `noisy` ONLY for:
+      1. Unambiguous non-word contraction drops (`dont -> don't`, `cant -> can't`, ...), OR
+      2. Explicit curated syntactic minimal pairs (`from/form`, `there/their`, `then/than`, ...)
+         when `eff_ctx` has >= 2 words (`"_" in eff_ctx`).
+    """
+    if noisy == word:
+        return False
+    is_unambiguous_contraction = (
+        "'" in word
+        and word.replace("'", "") == noisy
+        and noisy in UNAMBIGUOUS_CONTRACTION_DROPS
+    )
+    if is_unambiguous_contraction:
+        return False
+    if noisy not in valid_en_words:
+        return False
+    # `noisy` IS a valid English word! Allow ONLY curated syntactic minimal pairs with >= 2 words of context!
+    if eff_ctx and "_" in eff_ctx and (word, noisy) in EN_CONTEXT_MINIMAL_PAIR_EDGES:
+        return False
+    return True
+
+
+def is_ro_real_word_overcorrection(
+    clean_kana: str,
+    noisy_kana: str,
+    ja_valid_words: frozenset[str],
+) -> bool:
+    """Return True if `noisy_kana -> clean_kana` would over-correct a natural valid Japanese word/phrase.
+
+    Examples caught (returns True):
+      - Whole valid words: `たてる <- たべる`, `かわ <- かま`, `なかの <- ながの`
+      - Mutated real-word chunks at clean boundaries: `わたしはかう <- わたしはかく`,
+        `くるまをかう <- くるまをかく`, `ほんをのむ <- ほんをよむ`, `でんしゃになる <- でんしゃにのる`,
+        `うにをみる <- うみをみる`, `あしたあく <- あしたいく`, `きょうはさむい <- きょうはねむい`
+      - Particle-to-particle swaps anywhere in a multi-word phrase: `わたしがかく <- わたしはかく`,
+        `がっこうへいく <- がっこうにいく`
+    Preserves genuine pure-hiragana typos inside unbroken words (`ありがよう`, `ありがろう`, `かわいう`, `わかりなす`).
+    """
+    if noisy_kana == clean_kana:
+        return False
+    # Broken ASCII consonant cluster (`arigatpu -> ありがtぷ`, `watasji -> わたsjい`) is never natural Japanese
+    if any(ch not in _HIRAGANA_VALID for ch in noisy_kana):
+        return False
+    # 1. Whole-string valid Japanese word (any length!)
+    if noisy_kana in ja_valid_words:
+        return True
+    # Do not split inside an unbroken single valid Japanese word (preserves `ありがとう -> ありがよう`, `かわいい -> かわいう`)
+    if clean_kana in ja_valid_words:
+        return False
+
+    n_len, c_len = len(noisy_kana), len(clean_kana)
+    lcp = 0
+    lim = min(n_len, c_len)
+    while lcp < lim and noisy_kana[lcp] == clean_kana[lcp]:
+        lcp += 1
+    lcs = 0
+    while lcs < (lim - lcp) and noisy_kana[n_len - 1 - lcs] == clean_kana[c_len - 1 - lcs]:
+        lcs += 1
+    n_end = n_len - lcs
+
+    # 2. Single-kana particle-to-particle swap anywhere in phrase (`わたしはかく` <-> `わたしがかく`)
+    if n_len == c_len and n_end == lcp + 1 and lcp >= 2:
+        if clean_kana[lcp] in _RO_PARTICLES and noisy_kana[lcp] in _RO_PARTICLES:
+            return True
+
+    # 3. Minimal mutated real-word replacement at clean morpheme/particle boundaries
+    for s in range(max(0, n_end - 8), lcp + 1):
+        prev_is_particle = s > 0 and noisy_kana[s - 1] in _RO_PARTICLES
+        left_ok = (s == 0) or prev_is_particle
+        if not left_ok:
+            for k in range(2, min(8, s) + 1):
+                if noisy_kana[s - k : s] in ja_valid_words:
+                    left_ok = True
+                    break
+        if not left_ok:
+            continue
+        for e in range(max(n_end, s + 2), min(n_len, s + 8) + 1):
+            n_span = noisy_kana[s:e]
+            if n_span not in ja_valid_words:
+                continue
+            c_e = c_len - (n_len - e)
+            if c_e <= s:
+                continue
+            c_span = clean_kana[s:c_e]
+            if c_span == n_span or c_span not in ja_valid_words:
+                continue
+            # Avoid false flags on verb-stem + auxiliary homonyms (`わかります -> わかりなす`)
+            if c_span in _RO_AUX_HOMONYMS and not prev_is_particle:
+                continue
+            right_ok = (
+                (e == n_len)
+                or (noisy_kana[e] in _RO_PARTICLES)
+                or noisy_kana[e:].startswith(_RO_AUX_PREFIXES)
+            )
+            if not right_ok:
+                for k in range(2, min(8, n_len - e) + 1):
+                    if noisy_kana[e : e + k] in ja_valid_words:
+                        right_ok = True
+                        break
+            if right_ok:
+                return True
+    return False
 
 
 def _inject_single_substitution(s: str, rng: random.Random) -> Optional[str]:
@@ -415,9 +539,10 @@ def generate_en_sample(
 
         if not noisy or noisy == word or len(noisy) < 3:
             continue
-        # Rule B (Strict Real-word & Short-Prefix collision guard):
-        # 1) Reject noisy strings colliding with ANY valid English word in `high_freq_en_words` when
-        #    left_ctx is empty or single-word, EXCEPT unambiguous non-word contraction drops (`dont -> don't`).
+        # Rule B (Strict Real-word Over-Correction & Short-Prefix collision guard):
+        # 1) ALWAYS reject noisy strings colliding with ANY valid English word regardless of context length
+        #    (`("i_like", "cars") -> "cats"` is FORBIDDEN!), EXCEPT unambiguous contractions (`dont -> don't`)
+        #    or curated syntactic minimal pairs (`from/form`, `then/than`) with >= 2 words of context!
         # 2) Reject short (<=6 char) noisy strings colliding with common Clean Prefixes (`cra`, `swe`, `fas`, `appr`, `comple`)
         #    in weak/empty context (except high-freq typos `teh`/`helo`), and NEVER allow trailing-substring omissions.
         is_unambiguous_contraction = (
@@ -426,16 +551,22 @@ def generate_en_sample(
             and noisy in UNAMBIGUOUS_CONTRACTION_DROPS
         )
         weak_ctx = (not eff_ctx) or ("_" not in eff_ctx)
-        if weak_ctx and noisy in high_freq_en_words and not is_unambiguous_contraction:
+        if is_en_real_word_overcorrection(eff_ctx, noisy, word, high_freq_en_words):
             continue
         if not is_unambiguous_contraction:
             if len(noisy) < len(word) and word.startswith(noisy):
                 continue
-            if weak_ctx and len(noisy) <= 6 and noisy in en_prefix_set and noisy not in ("teh", "helo"):
-                continue
+            if noisy not in ("teh", "helo") and noisy in en_prefix_set:
+                if len(noisy) <= 5 or (weak_ctx and len(noisy) <= 6):
+                    continue
 
         passes = decompose_to_passes(noisy, word, max_passes=2)
         if not passes:
+            continue
+        if any(
+            is_en_real_word_overcorrection(eff_ctx, step_src, step_tgt, high_freq_en_words)
+            for step_src, step_tgt, _ in passes
+        ):
             continue
         if leak_guard is not None and any(
             leak_guard.is_en_sample_leaked(eff_ctx, step_src, step_tgt) for step_src, step_tgt, _ in passes
@@ -466,12 +597,15 @@ def generate_ro_sample(
     is_guard: bool = False,
     max_retries: int = 6,
     leak_guard: Optional["EvalLeakGuard"] = None,
+    ja_valid_words: Optional[frozenset[str]] = None,
 ) -> list[NoisySample]:
     """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid Romaji training sample(s).
 
     When `leak_guard` is provided, strictly enforces ZERO overlap with ALL 300 Gold RO cases
     (including all 25 `clean_prefix` entries and all typo pairs) and all Val RO entries.
+    Always blocks natural valid-Japanese-phrase over-corrections (`watasihakau -> watasihakaku`).
     """
+    eff_ja_words = ja_valid_words if ja_valid_words is not None else load_ja_common_words()
     profile = sample_romaji_profile(rng)
     clean_ro = kana_to_romaji(kana, profile=profile, rng=rng)
     if not clean_ro or len(clean_ro) > MAX_RO_INPUT_LEN or len(clean_ro) < 3:
@@ -534,8 +668,10 @@ def generate_ro_sample(
         if noisy_kana == kana:
             continue
 
-        # Rule B (Short standalone real-word collision & trailing particle swap guard):
+        # Rule B (Strict Natural-Japanese Over-Correction & Short-word / Particle-swap Guard):
         if len(kana) <= 4 and noisy_kana in high_freq_kana_words:
+            continue
+        if is_ro_real_word_overcorrection(kana, noisy_kana, eff_ja_words):
             continue
         # Never train ambiguous trailing particle-only swaps (incl. `の`: `mayone-zuno -> mayone-zuni`, `terebiha -> terebiga`)
         if (
@@ -564,6 +700,11 @@ def generate_ro_sample(
 
         passes = decompose_to_passes(noisy, clean_ro, max_passes=2)
         if not passes:
+            continue
+        if any(
+            is_ro_real_word_overcorrection(romaji_to_kana(step_tgt), romaji_to_kana(step_src), eff_ja_words)
+            for step_src, step_tgt, _ in passes
+        ):
             continue
         if leak_guard is not None and any(
             leak_guard.is_ro_sample_leaked(step_src, step_tgt) for step_src, step_tgt, _ in passes

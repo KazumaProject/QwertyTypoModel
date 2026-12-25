@@ -6,6 +6,7 @@ Zero external dependencies (stdlib only).
 
 from __future__ import annotations
 
+import functools
 import gzip
 import json
 from pathlib import Path
@@ -62,7 +63,9 @@ KNOWN_EN_MISSPELLINGS_DENY = KNOWN_EN_MISSPELLINGS_DENY - {
     "principle", "shining", "trafficking", "caribbean", "wether", "calender"
 }
 
-# English context-dependent minimal pairs (should be well-represented WITH left context)
+# Strictly syntactically disambiguable English context-dependent minimal pairs.
+# ONLY these pairs are allowed to produce real-word -> real-word typos (and ONLY when left_ctx has >= 2 words!).
+# Arbitrary real-word pairs like (`cars`, `cats`) or (`book`, `look`) are ALWAYS forbidden!
 EN_MINIMAL_PAIRS: tuple[tuple[str, str], ...] = (
     ("from", "form"),
     ("there", "their"),
@@ -78,17 +81,10 @@ EN_MINIMAL_PAIRS: tuple[tuple[str, str], ...] = (
     ("accept", "except"),
     ("weather", "whether"),
     ("here", "hear"),
-    ("know", "no"),
     ("right", "write"),
-    ("to", "too"),
-    ("by", "buy"),
-    ("for", "four"),
-    ("our", "are"),
-    ("word", "work"),
-    ("want", "went"),
-    ("with", "wish"),
-    ("that", "than"),
-    ("this", "thus"),
+)
+EN_CONTEXT_MINIMAL_PAIR_EDGES: frozenset[tuple[str, str]] = frozenset(
+    pair for a, b in EN_MINIMAL_PAIRS for pair in ((a, b), (b, a))
 )
 
 # Modern Japanese smartphone IME reading overrides (eliminates Sudachi/UniDic archaic readings!)
@@ -301,6 +297,25 @@ def load_en_clean_lexicon(resources_dir: Path = RESOURCES_DIR) -> tuple[frozense
         if w and is_valid_en_word(w.lower()) and (len(w) > 2 or w.lower() in VALID_EN_SHORT_WORDS)
     )
     return frozenset(words), contractions, guard_words
+
+
+@functools.lru_cache(maxsize=2)
+def load_ja_common_words(resources_dir: Path = RESOURCES_DIR) -> frozenset[str]:
+    """Load strictly-permissive modern Japanese common hiragana words & inflections (ODC-By + Apache-2.0 + CC0).
+
+    Used to prevent synthetic Romaji typos from turning into valid natural Japanese phrases
+    (e.g. `watasihakau -> watasihakaku`, `honwonomu -> honwoyomu`, `dennshaninaru -> dennshaninoru`).
+    """
+    ja_path = resources_dir / "ja_common_words.txt.gz"
+    words: set[str] = set(JA_PROPER_NOUN_SURNAMES) | set(JA_PROPER_NOUN_PLACES)
+    words.update(v for v in MODERN_JA_READING_OVERRIDES.values() if 2 <= len(v) <= 8)
+    if ja_path.is_file():
+        with gzip.open(ja_path, "rt", encoding="utf-8") as f:
+            for ln in f:
+                w = ln.strip()
+                if w:
+                    words.add(w)
+    return frozenset(words)
 
 
 def compute_en_word_cap(rank: int, scale: float = 1.0) -> tuple[int, int, float]:

@@ -28,8 +28,13 @@ from typing import Any, Iterable
 
 from .gold_benchmark import build_gold_en_300, build_gold_ro_300
 from .leak_guard import EvalLeakGuard, build_eval_leak_guard
-from .noise import generate_en_sample, generate_ro_sample
-from .resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon
+from .noise import (
+    generate_en_sample,
+    generate_ro_sample,
+    is_en_real_word_overcorrection,
+    is_ro_real_word_overcorrection,
+)
+from .resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon, load_ja_common_words
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
     CHAR_TO_ID,
@@ -331,18 +336,21 @@ def run_qa_audit_on_iterables(
         "ro_len_buckets": dict(sorted(ro_len_buckets.items())),
     }
 
-    # --- Gate 4: Dynamic Noise & Round-Trip / Collision Audit (with active EvalLeakGuard) ---
+    # --- Gate 4: Dynamic Noise, Round-Trip & Strict Real-Word Over-Correction Audit ---
     high_freq_en = clean_en_vocab
     en_prefix_set = frozenset(
         w[:k] for w, _ in en_word_counts.most_common(30_000) for k in range(3, min(len(w), 8))
     )
     high_freq_kana = frozenset(high_freq_kana_list)
+    ja_valid_words = load_ja_common_words() | high_freq_kana
 
     n_en_test = min(noise_sample_n // 2, len(en_reservoir))
     n_ro_test = min(noise_sample_n // 2, len(ro_reservoir))
     roundtrip_fail = 0
     equiv_ro_collision = 0
     ctx_free_en_collision = 0
+    en_real_word_overcorrection = 0
+    ro_real_word_overcorrection = 0
     gen_en_eval_overlap = 0
     gen_ro_eval_overlap = 0
     en_cat_counts: Counter[str] = Counter()
@@ -367,6 +375,8 @@ def run_qa_audit_on_iterables(
             if sp.src != sp.tgt and not sp.left_ctx and sp.src in high_freq_en:
                 if not ("'" in sp.tgt and sp.tgt.replace("'", "") == sp.src):
                     ctx_free_en_collision += 1
+            if sp.src != sp.tgt and is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, high_freq_en):
+                en_real_word_overcorrection += 1
             if audit_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt):
                 gen_en_eval_overlap += 1
             if len(sample_noisy_en) < 60 and sp.src != sp.tgt:
@@ -379,13 +389,19 @@ def run_qa_audit_on_iterables(
             high_freq_kana_words=high_freq_kana,
             is_guard=bool(row.get("is_guard", False)),
             leak_guard=leak_guard,
+            ja_valid_words=ja_valid_words,
         )
         for sp in samples:
             ro_cat_counts[sp.category] += 1
             if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
                 roundtrip_fail += 1
-            if sp.src != sp.tgt and romaji_to_kana(sp.src) == romaji_to_kana(sp.tgt):
-                equiv_ro_collision += 1
+            if sp.src != sp.tgt:
+                nk = romaji_to_kana(sp.src)
+                tk = romaji_to_kana(sp.tgt)
+                if nk == tk:
+                    equiv_ro_collision += 1
+                if is_ro_real_word_overcorrection(tk, nk, ja_valid_words):
+                    ro_real_word_overcorrection += 1
             if audit_guard.is_ro_sample_leaked(sp.src, sp.tgt):
                 gen_ro_eval_overlap += 1
             if len(sample_noisy_ro) < 60 and sp.src != sp.tgt:
@@ -397,6 +413,8 @@ def run_qa_audit_on_iterables(
         and roundtrip_fail == 0
         and equiv_ro_collision == 0
         and ctx_free_en_collision == 0
+        and en_real_word_overcorrection == 0
+        and ro_real_word_overcorrection == 0
     )
     report["gates"]["gate4_noise_roundtrip"] = {
         "passed": gate4_pass,
@@ -405,6 +423,8 @@ def run_qa_audit_on_iterables(
         "roundtrip_fail": roundtrip_fail,
         "equiv_romaji_collision": equiv_ro_collision,
         "ctx_free_en_real_word_collision": ctx_free_en_collision,
+        "en_real_word_overcorrection": en_real_word_overcorrection,
+        "ro_real_word_overcorrection": ro_real_word_overcorrection,
         "en_category_counts": dict(en_cat_counts),
         "ro_category_counts": dict(ro_cat_counts),
     }
@@ -456,6 +476,8 @@ def run_qa_audit_on_iterables(
                 en_gen_checked += 1
                 if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
                     roundtrip_fail += 1
+                if sp.src != sp.tgt and is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, clean_en_vocab):
+                    en_real_word_overcorrection += 1
                 en_groups[(sp.left_ctx, sp.src)][sp.tgt] += 1
                 if audit_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt):
                     gen_en_eval_overlap += 1
@@ -483,10 +505,15 @@ def run_qa_audit_on_iterables(
                 high_freq_kana_words=high_freq_kana,
                 is_guard=bool(r.get("is_guard", False)),
                 leak_guard=leak_guard,
+                ja_valid_words=ja_valid_words,
             ):
                 ro_gen_checked += 1
                 if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
                     roundtrip_fail += 1
+                if sp.src != sp.tgt and is_ro_real_word_overcorrection(
+                    romaji_to_kana(sp.tgt), romaji_to_kana(sp.src), ja_valid_words
+                ):
+                    ro_real_word_overcorrection += 1
                 ro_groups[sp.src][sp.tgt] += 1
                 if audit_guard.is_ro_sample_leaked(sp.src, sp.tgt):
                     gen_ro_eval_overlap += 1
@@ -504,9 +531,11 @@ def run_qa_audit_on_iterables(
     ro_true_conflict_rate = ro_true_conflict_grp / max(1, ro_total_grp)
     ro_groups.clear()
 
-    # Sync Gate 4 roundtrip_fail in case any Gate 7 full-corpus dynamic pass failed round-trip
-    if roundtrip_fail > 0:
+    # Sync Gate 4 counters in case any Gate 7 full-corpus dynamic pass failed round-trip or over-correction check
+    if roundtrip_fail > 0 or en_real_word_overcorrection > 0 or ro_real_word_overcorrection > 0:
         report["gates"]["gate4_noise_roundtrip"]["roundtrip_fail"] = roundtrip_fail
+        report["gates"]["gate4_noise_roundtrip"]["en_real_word_overcorrection"] = en_real_word_overcorrection
+        report["gates"]["gate4_noise_roundtrip"]["ro_real_word_overcorrection"] = ro_real_word_overcorrection
         report["gates"]["gate4_noise_roundtrip"]["passed"] = False
 
     # --- Gate 6: Zero-Leak, Global Zero-Duplicate & Generated-Eval Zero-Overlap ---

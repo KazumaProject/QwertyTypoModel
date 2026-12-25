@@ -609,15 +609,15 @@ _RO_OMIT: list[tuple[str, str]] = [
     ("arigtou", "arigatou"),
     ("argatou", "arigatou"),
     ("rigatou", "arigatou"),
-    ("hayou", "ohayou"),
     ("ohyou", "ohayou"),
+    ("oahyou", "ohayou"),
     ("konnichha", "konnichiha"),
     ("konichiwa", "konnichiwa"),
     ("wtashi", "watashi"),
     ("watshi", "watashi"),
     ("daijbu", "daijoubu"),
     ("daijobu", "daijoubu"),
-    ("hontoni", "hontouni"),
+    ("hnotouni", "hontouni"),
     ("hntouni", "hontouni"),
     ("gakou", "gakkou"),
     ("gakko", "gakkou"),
@@ -633,7 +633,7 @@ _RO_OMIT: list[tuple[str, str]] = [
     ("kakunnsuru", "kakuninsuru"),
     ("renrkushimasu", "renrakushimasu"),
     ("shigto", "shigoto"),
-    ("shuchou", "shucchou"),
+    ("shuccou", "shucchou"),
     ("uchiwase", "uchiawase"),
     ("sukejuru", "sukeju-ru"),
     ("purojkuto", "purojekuto"),
@@ -641,14 +641,14 @@ _RO_OMIT: list[tuple[str, str]] = [
     ("ryoukaishmasu", "ryoukaishimasu"),
     ("sumimsen", "sumimasen"),
     ("wakarimsu", "wakarimasu"),
-    ("omoshiro", "omoshiroi"),
-    ("muzukashi", "muzukashii"),
-    ("tanoshi", "tanoshii"),
-    ("atarashi", "atarashii"),
+    ("omoshirio", "omoshiroi"),
+    ("muzkashii", "muzukashii"),
+    ("tnoshii", "tanoshii"),
+    ("atrashii", "atarashii"),
     ("pasokon", "pasokonn"),
 ]
 _RO_OMIT[16] = ("ashitanoyotei"[:-1], "ashitanoyotei")  # replace with unambiguous leading omit
-_RO_OMIT[16] = ("shitahaame", "ashitahaame")
+_RO_OMIT[16] = ("ashitahame", "ashitahaame")
 _RO_OMIT[17] = ("dennshgaokureta", "dennshagaokureta")
 
 _RO_INSERT: list[tuple[str, str]] = [
@@ -713,7 +713,7 @@ _RO_MULTI: list[tuple[str, str]] = [
     ("purojekutp", "purojekuto"),
     ("kyannsefu", "kyannseru"),
     ("uchiawse", "uchiawase"),
-    ("dennshagakureta", "dennshagaokureta"),
+    ("dennshgaokreta", "dennshagaokureta"),
     ("ko-hi-wonomj", "ko-hi-wonomu"),
     ("ra-mennwotabery", "ra-mennwotaberu"),
     ("ashitanoyoteowokakuninnsuru", "ashitanoyoteiwokakuninnsuru"),

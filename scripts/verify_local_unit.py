@@ -32,9 +32,19 @@ if str(REPO_ROOT) not in sys.path:
 
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
 from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
-from qwerty_typo.noise import generate_en_sample, generate_ro_sample
+from qwerty_typo.noise import (
+    generate_en_sample,
+    generate_ro_sample,
+    is_en_real_word_overcorrection,
+    is_ro_real_word_overcorrection,
+)
 from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_records
-from qwerty_typo.resources import KNOWN_EN_MISSPELLINGS_DENY, compute_en_word_cap, load_en_clean_lexicon
+from qwerty_typo.resources import (
+    KNOWN_EN_MISSPELLINGS_DENY,
+    compute_en_word_cap,
+    load_en_clean_lexicon,
+    load_ja_common_words,
+)
 from qwerty_typo.romaji import kana_to_romaji, romaji_to_kana
 from qwerty_typo.vocab import (
     CHAR_VOCAB,
@@ -240,6 +250,46 @@ def main() -> None:
             _verify_manifest_entry("en_train/shard_0000.parquet", p, {"en_train/shard_0000.parquet": meta}, fails, ok)
             assert fails and "en_train/shard_0000.parquet" not in ok, f"Bad manifest case #{idx} wrongly verified: {meta}"
     print("[9] Strict MANIFEST SHA-256 & size check (rejects missing/empty/null/malformed sha256): PASSED")
+
+    # [10] Strict Natural-Input Over-Correction Regression Guard (EN: i like cars -> cats; RO: watasihakau -> watasihakaku)
+    ja_words = load_ja_common_words()
+    assert len(ja_words) >= 30_000, f"Expected bundled ja_common_words >= 30k, got {len(ja_words)}"
+    assert is_en_real_word_overcorrection("i_like", "cars", "cats", clean_vocab), "EN i_like cars->cats MUST be blocked!"
+    assert is_en_real_word_overcorrection("she_bought_a", "hat", "cat", clean_vocab), "EN hat->cat MUST be blocked!"
+    assert is_en_real_word_overcorrection("", "form", "from", clean_vocab), "Empty-ctx form->from MUST be blocked!"
+    assert not is_en_real_word_overcorrection("he_came", "form", "from", clean_vocab), "Rich-ctx minimal pair form->from allowed!"
+    assert not is_en_real_word_overcorrection("i", "dont", "don't", clean_vocab), "Contraction dont->don't allowed!"
+    for _ in range(2_000):
+        for sp in generate_en_sample("cats", "i_like", rng, clean_vocab, en_prefix, context_dropout_prob=0.0):
+            assert sp.src != "cars", f"Over-correction generated: {sp}"
+            assert not is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, clean_vocab), f"EN over-correction: {sp}"
+
+    ro_traps = [
+        ("わたしはかく", "わたしはかう"),
+        ("くるまをかく", "くるまをかう"),
+        ("ほんをよむ", "ほんをのむ"),
+        ("ほんをよんだ", "ほんをのんだ"),
+        ("でんしゃにのる", "でんしゃになる"),
+        ("うみをみる", "うにをみる"),
+        ("たべる", "たてる"),
+        ("かま", "かわ"),
+        ("あしたいく", "あしたあく"),
+        ("わたしはかく", "わたしがかく"),
+        ("がっこうにいく", "がっこうへいく"),
+    ]
+    for ck, nk in ro_traps:
+        assert is_ro_real_word_overcorrection(ck, nk, ja_words), f"RO natural trap missed: {nk} <- {ck}"
+    # Ensure genuine pure-hiragana typos inside unbroken words are NOT falsely rejected
+    for ck, nk in [("ありがとう", "ありがよう"), ("ありがとう", "ありがろう"), ("かわいい", "かわいう"), ("わかります", "わかりなす")]:
+        assert not is_ro_real_word_overcorrection(ck, nk, ja_words), f"Genuine typo falsely rejected: {nk} <- {ck}"
+    for _ in range(2_000):
+        for sp in generate_ro_sample("わたしはかく", rng, high_freq_kana, ja_valid_words=ja_words):
+            nk = romaji_to_kana(sp.src)
+            assert nk != "わたしはかう", f"RO over-correction watasihakau->watasihakaku generated: {sp}"
+            assert nk != "わたしがかく", f"RO particle over-correction watasigakaku->watasihakaku generated: {sp}"
+            if sp.src != sp.tgt:
+                assert not is_ro_real_word_overcorrection("わたしはかく", nk, ja_words), f"RO over-correction: {sp}"
+    print("[10] Strict Natural-Input Over-Correction Guard (EN cars->cats & RO watasihakau->watasihakaku blocked): PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 

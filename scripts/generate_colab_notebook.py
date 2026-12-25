@@ -199,7 +199,12 @@ try:
     run_streamed(["git", "rev-parse", "--short", "HEAD"], cwd=str(work_dir))
 
     # 4. Assert bundled clean lexicon resources exist
-    for rel_req in ("resources/scowl_en_70.txt.gz", "resources/sumire_en_manual_words.json", "NOTICE"):
+    for rel_req in (
+        "resources/scowl_en_70.txt.gz",
+        "resources/ja_common_words.txt.gz",
+        "resources/sumire_en_manual_words.json",
+        "NOTICE",
+    ):
         rf = work_dir / rel_req
         assert rf.is_file(), f"Missing required repo resource: {rf}"
 
