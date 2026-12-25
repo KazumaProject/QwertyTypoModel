@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from .resources import UNAMBIGUOUS_CONTRACTION_DROPS
 from .romaji import kana_to_romaji, romaji_to_kana, sample_romaji_profile
@@ -27,6 +27,9 @@ from .vocab import (
     compute_qwerty_edit_tags,
     decompose_to_passes,
 )
+
+if TYPE_CHECKING:
+    from .leak_guard import EvalLeakGuard
 
 # Sumire standard 3-row QWERTY physical centers (in key-width units, matching qwerty_layout.xml)
 QWERTY_KEY_COORDS: dict[str, tuple[float, float]] = {
@@ -315,27 +318,51 @@ def generate_en_sample(
     is_guard: bool = False,
     context_dropout_prob: float = 0.35,
     max_retries: int = 6,
+    leak_guard: Optional["EvalLeakGuard"] = None,
 ) -> list[NoisySample]:
-    """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid English training sample(s)."""
+    """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid English training sample(s).
+
+    When `leak_guard` is provided, strictly enforces ZERO overlap with held-out Gold/Val eval triples
+    BOTH before and AFTER context dropout (`context_dropout_prob`).
+    """
     eff_ctx = "" if (not left_ctx or rng.random() < context_dropout_prob) else left_ctx
+    # Post-dropout eval protection: NEVER drop a valid left_ctx to "" if ("", word) is held out in Gold/Val!
+    if leak_guard is not None and not eff_ctx and left_ctx and leak_guard.is_en_word_empty_ctx_blocked(word):
+        eff_ctx = left_ctx
+
+    def _safe_clean(target_word: str, cat: str) -> list[NoisySample]:
+        use_ctx = eff_ctx
+        if leak_guard is not None and leak_guard.is_en_sample_leaked(use_ctx, target_word, target_word):
+            if not use_ctx and left_ctx and not leak_guard.is_en_sample_leaked(left_ctx, target_word, target_word):
+                use_ctx = left_ctx
+            else:
+                return []
+        return [NoisySample(target_word, target_word, [KEEP_TAG] * (len(target_word) + 1), cat, use_ctx, "en")]
 
     # Guard words are mostly Clean ($KEEP) to protect proper nouns/brands/abbreviations
     if is_guard:
         if rng.random() < 0.85 or len(word) < 3:
-            return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean_guard", eff_ctx, "en")]
+            return _safe_clean(word, "clean_guard")
 
     # Choose category according to Rev 3 target mix
     r = rng.random()
     if r < 0.22:
-        return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+        return _safe_clean(word, "clean")
     if r < 0.31:
         # Clean Prefix (mid-typing protection): strictly len >= 3 so 2-char prefixes (`fo`, `fi`, `ta`)
         # never collide with 2-char transpositions (`of -> fo`, `if -> fi`, `at -> ta`)!
         if len(word) >= 5:
-            cut = rng.randint(3, len(word) - 1)
-            pref = word[:cut]
-            return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", eff_ctx, "en")]
-        return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+            for _ in range(max_retries):
+                cut = rng.randint(3, len(word) - 1)
+                pref = word[:cut]
+                use_ctx = eff_ctx
+                if leak_guard is not None and leak_guard.is_en_sample_leaked(use_ctx, pref, pref):
+                    if not use_ctx and left_ctx and not leak_guard.is_en_sample_leaked(left_ctx, pref, pref):
+                        use_ctx = left_ctx
+                    else:
+                        continue
+                return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", use_ctx, "en")]
+        return _safe_clean(word, "clean")
 
     # For 2-char words (`if`, `of`, `in`, `at`, `as`, `or`, `to`), ONLY allow cross-hand transposition
     # when the result is non-word and non-ambiguous; never sub/insert/omit tiny 2-char words into chaos.
@@ -343,10 +370,11 @@ def generate_en_sample(
         if len(word) == 2 and word in ("if", "of", "in", "at", "as", "or", "to", "is", "it"):
             swapped = word[1] + word[0]
             if swapped not in high_freq_en_words and swapped not in ("on", "no", "so", "do", "go", "ti", "si"):
-                tags = compute_qwerty_edit_tags(swapped, word)
-                if tags is not None:
-                    return [NoisySample(swapped, word, tags, "swap", eff_ctx, "en")]
-        return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+                if leak_guard is None or not leak_guard.is_en_sample_leaked(eff_ctx, swapped, word):
+                    tags = compute_qwerty_edit_tags(swapped, word)
+                    if tags is not None:
+                        return [NoisySample(swapped, word, tags, "swap", eff_ctx, "en")]
+        return _safe_clean(word, "clean")
 
     # Noisy categories (remaining 69%) for len(word) >= 3.
     # Strictly disable trailing-char omission (`allow_trailing=False`) because `word[:-1]` is a
@@ -402,6 +430,10 @@ def generate_en_sample(
         passes = decompose_to_passes(noisy, word, max_passes=2)
         if not passes:
             continue
+        if leak_guard is not None and any(
+            leak_guard.is_en_sample_leaked(eff_ctx, step_src, step_tgt) for step_src, step_tgt, _ in passes
+        ):
+            continue
         out: list[NoisySample] = []
         for step_src, step_tgt, step_tags in passes:
             out.append(
@@ -417,7 +449,7 @@ def generate_en_sample(
         return out
 
     # Fallback to clean if retries exhausted
-    return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
+    return _safe_clean(word, "clean")
 
 
 def generate_ro_sample(
@@ -426,8 +458,13 @@ def generate_ro_sample(
     high_freq_kana_words: frozenset[str],
     is_guard: bool = False,
     max_retries: int = 6,
+    leak_guard: Optional["EvalLeakGuard"] = None,
 ) -> list[NoisySample]:
-    """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid Romaji training sample(s)."""
+    """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid Romaji training sample(s).
+
+    When `leak_guard` is provided, strictly enforces ZERO overlap with ALL 300 Gold RO cases
+    (including all 25 `clean_prefix` entries and all typo pairs) and all Val RO entries.
+    """
     profile = sample_romaji_profile(rng)
     clean_ro = kana_to_romaji(kana, profile=profile, rng=rng)
     if not clean_ro or len(clean_ro) > MAX_RO_INPUT_LEN or len(clean_ro) < 3:
@@ -436,19 +473,27 @@ def generate_ro_sample(
     if any(ch not in EDIT_TARGET_SET for ch in clean_ro):
         return []
 
+    def _safe_ro_clean(cat: str) -> list[NoisySample]:
+        if leak_guard is not None and leak_guard.is_ro_sample_leaked(clean_ro, clean_ro):
+            return []
+        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), cat, "", "ro")]
+
     if is_guard and rng.random() < 0.85:
-        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean_guard", "", "ro")]
+        return _safe_ro_clean("clean_guard")
 
     r = rng.random()
     if r < 0.22:
-        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean", "", "ro")]
+        return _safe_ro_clean("clean")
     if r < 0.32:
         # Clean Prefix (mid-typing protection, including unfinished consonant tails like `arigat`, `konn`)
         if len(clean_ro) >= 5:
-            cut = rng.randint(3, len(clean_ro) - 1)
-            pref = clean_ro[:cut]
-            return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", "", "ro")]
-        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean", "", "ro")]
+            for _ in range(max_retries):
+                cut = rng.randint(3, len(clean_ro) - 1)
+                pref = clean_ro[:cut]
+                if leak_guard is not None and leak_guard.is_ro_sample_leaked(pref, pref):
+                    continue
+                return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", "", "ro")]
+        return _safe_ro_clean("clean")
 
     for _ in range(max_retries):
         nr = rng.random()
@@ -513,6 +558,10 @@ def generate_ro_sample(
         passes = decompose_to_passes(noisy, clean_ro, max_passes=2)
         if not passes:
             continue
+        if leak_guard is not None and any(
+            leak_guard.is_ro_sample_leaked(step_src, step_tgt) for step_src, step_tgt, _ in passes
+        ):
+            continue
         out: list[NoisySample] = []
         for step_src, step_tgt, step_tags in passes:
             out.append(
@@ -527,4 +576,4 @@ def generate_ro_sample(
             )
         return out
 
-    return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), "clean", "", "ro")]
+    return _safe_ro_clean("clean")

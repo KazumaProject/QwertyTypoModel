@@ -3,8 +3,11 @@
 
 Enforces all Sumire Colab notebook quality standards:
   - Fail-fast HF_TOKEN (`userdata.get` with SecretNotFoundError handling) & whoami check
+  - Secret-safe GitHub clone via temporary 0700 GIT_ASKPASS helper + log redaction (NEVER prints tokens!)
   - Safe pip install without `--upgrade` breaking Colab preinstalled pyarrow/huggingface-hub
-  - Real-time streaming `subprocess.Popen(..., stdout=PIPE, stderr=STDOUT)` (no silent subprocess.run)
+  - Real-time streaming `subprocess.Popen(..., stdout=PIPE, stderr=STDOUT)` with secret redaction
+  - Full-corpus 8-Gate QA BEFORE atomic publish to HF (zero failed/partial/mixed shards!)
+  - 100% full-shard remote re-audit (`--max-shards 0`)
   - Guaranteed `try / finally: runtime.unassign()` so zero CU is wasted on finish or error
   - Full `ast.parse()` syntax validation across every code cell
 """
@@ -28,7 +31,6 @@ def _md(lines: list[str]) -> dict:
 
 
 def _code(src: str) -> dict:
-    # Validate syntax strictly via ast.parse()
     ast.parse(src)
     lines = src.splitlines()
     return {
@@ -47,7 +49,9 @@ def build_notebook() -> dict:
                 "# Sumire QWERTY English & Romaji Corpus Builder (HF-Native, Zero Local SSD)",
                 "",
                 "- **Strict Permissive Licenses ONLY**: SCOWL-70 (US/GB/CA, no AU — HPND), FineWeb / FineWeb-2 `jpn_Jpan` (ODC-By 1.0), OpenAssistant `oasst2` / `llm-jp/oasst2-33k-ja` (Apache-2.0), SudachiDict core (Apache-2.0), Curated Guard (CC0-1.0).",
-                "- **Workflow**: Run `MODE = 'pilot'` (1% = 300k EN + 150k RO) first -> inspect all 7 QA gates & human samples -> switch to `MODE = 'full'` (30M EN + 15M RO) only after all 7 QA gates pass.",
+                "- **Atomic QA-Before-Publish**: Builds into local `/tmp` (or isolated `_staging/` for `full`), runs **100% full-corpus 8-Gate QA** (including Gate 0 completeness, ALL 300 Gold EN incl. 224 empty-ctx, ALL 300 Gold RO incl. 25 clean_prefix, post-dropout generated eval overlap = 0), and publishes atomically to HF **ONLY if all 8 gates PASS**.",
+                "- **No Mixed Shards**: Refuses to mix into an existing prefix unless `OVERWRITE = True` (which atomically replaces obsolete files in one commit after QA passes).",
+                "- **Workflow**: Run `MODE = 'pilot'` (1% = 300k EN + 150k RO) first -> verify 100% 8-Gate PASS -> train diagnostic model & evaluate on **real human typo benchmarks** (GitHub Typo / Aalto 37k / JFLEG / JWTD v2 + official AJIMEE v1/v2 & Anthy + Sumire real mobile keylog) -> switch to `MODE = 'full'` (30M EN + 15M RO).",
                 "- **Recommended Runtime**: Colab **CPU High-RAM** (~0.3 CU/h, 8-12 vCPU). GPU is NOT needed for corpus building.",
                 "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` to prevent CU waste.",
             ]
@@ -63,7 +67,7 @@ GITHUB_BRANCH = "main"
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
 MODE = "pilot"          # "pilot" (1% QA first) or "full" (45M production)
 PATH_PREFIX = ""        # empty -> auto ("pilot" or "v1")
-OVERWRITE = False       # set True to rebuild existing shards cleanly after pipeline updates
+OVERWRITE = False       # set True to atomically replace existing prefix ONLY AFTER 8-Gate QA passes
 WORKERS = max(2, min(8, (os.cpu_count() or 4) - 1))
 BATCH_COMMIT_SIZE = 8
 AUTO_UNASSIGN = True    # ALWAYS release Colab runtime on completion or error
@@ -83,7 +87,7 @@ if not hf_token:
     raise RuntimeError("HF_TOKEN is empty! Please set a valid write-scoped Hugging Face token.")
 os.environ["HF_TOKEN"] = hf_token
 
-# Optional GitHub token for private repo clone
+# Optional GitHub token for private repo clone (passed via temporary GIT_ASKPASS, NEVER logged or embedded in URL!)
 gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
 if not gh_token:
     try:
@@ -95,22 +99,32 @@ if gh_token:
     os.environ["GITHUB_TOKEN"] = gh_token
 
 print(f"[CFG] MODE={MODE} OVERWRITE={OVERWRITE} HF_DATASET_REPO={HF_DATASET_REPO} WORKERS={WORKERS} CPUs={os.cpu_count()}")
-print(f"[CFG] Python={sys.version.split()[0]} AUTO_UNASSIGN={AUTO_UNASSIGN}")
+print(f"[CFG] Python={sys.version.split()[0]} AUTO_UNASSIGN={AUTO_UNASSIGN} GITHUB_TOKEN_SET={bool(gh_token)}")
 """
         ),
         _code(
-            """# Cell 2: Clone Repo, Install Missing Deps Safely, Run Build + 7-Gate QA, Auto-Unassign
+            """# Cell 2: Secret-Safe Clone, Install Missing Deps Safely, Run Build + Full-Corpus 8-Gate QA, Auto-Unassign
 import importlib.util
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 
+def _redact_secrets(text: str) -> str:
+    for key in ("HF_TOKEN", "GITHUB_TOKEN"):
+        val = os.environ.get(key, "").strip()
+        if val and val in text:
+            text = text.replace(val, f"***{key}_REDACTED***")
+    return text
+
+
 def run_streamed(cmd: list[str], cwd: str | None = None, env: dict[str, str] | None = None) -> None:
-    print(f"\\n$ {' '.join(cmd)}", flush=True)
+    print(f"\\n$ {_redact_secrets(' '.join(cmd))}", flush=True)
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -122,10 +136,35 @@ def run_streamed(cmd: list[str], cwd: str | None = None, env: dict[str, str] | N
     )
     assert proc.stdout is not None
     for line in proc.stdout:
-        print(line, end="", flush=True)
+        print(_redact_secrets(line), end="", flush=True)
     rc = proc.wait()
     if rc != 0:
-        raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(cmd)}")
+        raise RuntimeError(f"Command failed with exit code {rc}: {_redact_secrets(' '.join(cmd))}")
+
+
+def clone_repo_secret_safe(repo_url: str, branch: str, dest: Path) -> None:
+    \"\"\"Clone repo using temporary 0700 GIT_ASKPASS helper if GITHUB_TOKEN is set.
+    Never embeds token in URL, CLI args, logs, or .git/config.
+    \"\"\"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    askpass_path: Path | None = None
+    try:
+        if env.get("GITHUB_TOKEN"):
+            fd, raw_path = tempfile.mkstemp(prefix="git_askpass_", suffix=".sh")
+            askpass_path = Path(raw_path)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\\n")
+                f.write('case "$1" in\\n')
+                f.write('  *Username*) printf "%s\\\\n" "x-access-token" ;;\\n')
+                f.write('  *) printf "%s\\\\n" "$GITHUB_TOKEN" ;;\\n')
+                f.write("esac\\n")
+            os.chmod(askpass_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            env["GIT_ASKPASS"] = str(askpass_path)
+        run_streamed(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)], env=env)
+    finally:
+        if askpass_path is not None and askpass_path.exists():
+            askpass_path.unlink(missing_ok=True)
 
 
 t_start = time.time()
@@ -153,13 +192,10 @@ try:
     who = HfApi(token=os.environ["HF_TOKEN"]).whoami()
     print(f"[AUTH] Logged into Hugging Face as: {who.get('name')}", flush=True)
 
-    # 3. Clean fresh clone of QwertyTypoModel
+    # 3. Clean fresh secret-safe clone of QwertyTypoModel
     if work_dir.exists():
         shutil.rmtree(work_dir)
-    clone_url = GITHUB_REPO_URL
-    if os.environ.get("GITHUB_TOKEN") and clone_url.startswith("https://"):
-        clone_url = clone_url.replace("https://", f"https://{os.environ['GITHUB_TOKEN']}@", 1)
-    run_streamed(["git", "clone", "--depth", "1", "--branch", GITHUB_BRANCH, clone_url, str(work_dir)])
+    clone_repo_secret_safe(GITHUB_REPO_URL, GITHUB_BRANCH, work_dir)
     run_streamed(["git", "rev-parse", "--short", "HEAD"], cwd=str(work_dir))
 
     # 4. Assert bundled clean lexicon resources exist
@@ -167,10 +203,10 @@ try:
         rf = work_dir / rel_req
         assert rf.is_file(), f"Missing required repo resource: {rf}"
 
-    # 5. Run unit & 20k noise self-test first
+    # 5. Run unit & 20k noise + leak-guard self-test first
     run_streamed([sys.executable, "scripts/verify_local_unit.py"], cwd=str(work_dir))
 
-    # 6. Run HF-native streaming build & automated 7-gate QA
+    # 6. Run HF-native streaming build + Full-Corpus 8-Gate QA (publishes atomically ONLY if QA PASSES!)
     build_cmd = [
         sys.executable,
         "scripts/build_hf_corpus.py",
@@ -185,7 +221,7 @@ try:
         build_cmd.append("--overwrite")
     run_streamed(build_cmd, cwd=str(work_dir))
 
-    # 7. Stream-audit back from HF to verify remote shards & print human-review samples
+    # 7. Full-shard (100%) remote stream-audit back from HF + MANIFEST SHA-256 verification
     eff_prefix = PATH_PREFIX or ("pilot" if MODE == "pilot" else "v1")
     run_streamed(
         [
@@ -193,7 +229,7 @@ try:
             "scripts/audit_hf_corpus.py",
             "--hf-repo", HF_DATASET_REPO,
             "--path-prefix", eff_prefix,
-            "--max-shards", "4",
+            "--max-shards", "0",
             "--print-samples", "25",
         ],
         cwd=str(work_dir),
@@ -231,7 +267,6 @@ def main() -> None:
     nb = build_notebook()
     OUT_NB.parent.mkdir(parents=True, exist_ok=True)
     OUT_NB.write_text(json.dumps(nb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    # Re-read and verify every code cell with ast.parse()
     loaded = json.loads(OUT_NB.read_text(encoding="utf-8"))
     code_cells = [c for c in loaded["cells"] if c["cell_type"] == "code"]
     for idx, cell in enumerate(code_cells):

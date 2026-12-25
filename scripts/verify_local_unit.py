@@ -5,11 +5,17 @@ Verifies:
   1. Vocab & tag sizes, encoding offsets (`<BOS_RO>` vs `<BOS_EN>..<SEP>`)
   2. OSA Edit-Tag & 2-pass decomposition 100% round-trip
   3. Sumire RomajiMap `romaji_to_kana()` & multi-profile `kana_to_romaji()` round-trip
-  4. SCOWL-70 lexicon zero-misspelling check
+  4. SCOWL-70 lexicon zero-misspelling & <=2-char junk filter check
   5. Gold 600 benchmark validity & 2-pass tag representability
   6. Dynamic noise generator (20,000 samples): 0 round-trip failures, 0 equiv-romaji collisions,
-     0 context-free high-freq English real-word collisions
-  7. EvalLeakGuard exact & N-gram blocking
+     0 context-free high-freq English real-word collisions, 0 trailing EN omissions,
+     0 trailing RO consonant insertions, 0 short pure-hiragana RO omissions
+  7. EvalLeakGuard strict protection:
+     - ALL 224 empty-ctx Gold EN cases blocked (0/224 bypass!)
+     - Post-35%-context-dropout dynamic EN generation has 0/20,000 overlap with Gold EN 300!
+     - ALL 25 Gold RO `clean_prefix` cases & all 300 Gold RO `(src, tgt)` pairs blocked,
+       with 0/20,000 generated overlap!
+  8. QA Gate 0 Completeness rejects empty (0-row) or underfilled corpora!
 """
 
 from __future__ import annotations
@@ -25,15 +31,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
-from qwerty_typo.leak_guard import EvalLeakGuard
+from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
 from qwerty_typo.noise import generate_en_sample, generate_ro_sample
+from qwerty_typo.qa import run_qa_audit_on_records
 from qwerty_typo.resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon
 from qwerty_typo.romaji import kana_to_romaji, romaji_to_kana
 from qwerty_typo.vocab import (
     CHAR_VOCAB,
     TAG_VOCAB,
     apply_qwerty_tags,
-    compute_qwerty_edit_tags,
     decompose_to_passes,
     encode_en_input,
     encode_ro_input,
@@ -87,7 +93,7 @@ def main() -> None:
     print(f"[3] Romaji multi-profile round-trip ({len(test_kanas)*4} cases): PASSED")
 
     # SCOWL lexicon check
-    clean_vocab, contractions, guard_words = load_en_clean_lexicon()
+    clean_vocab, _, _ = load_en_clean_lexicon()
     assert len(clean_vocab) > 100_000, f"Unexpectedly small SCOWL lexicon: {len(clean_vocab)}"
     overlap_deny = clean_vocab & KNOWN_EN_MISSPELLINGS_DENY
     assert not overlap_deny, f"Misspellings leaked into clean_vocab: {overlap_deny}"
@@ -111,49 +117,69 @@ def main() -> None:
             assert romaji_to_kana(g["src"]) != romaji_to_kana(g["tgt"]), f"RO Gold equiv kana typo: {g}"
     print("[5] Gold 600 (EN 300 + RO 300) validity & <=2-pass representability: PASSED")
 
-    # 20,000 dynamic noise stress test
+    # Strict EvalLeakGuard verification across ALL 300 Gold EN + ALL 300 Gold RO!
+    full_guard = build_eval_leak_guard(gold_en=gold_en, gold_ro=gold_ro)
+    empty_ctx_gold_en = [g for g in gold_en if not g["left_ctx"]]
+    assert len(empty_ctx_gold_en) == 224, f"Expected 224 empty-ctx Gold EN cases, got {len(empty_ctx_gold_en)}"
+    for g in empty_ctx_gold_en:
+        assert full_guard.is_en_leaked("", g["tgt"]), f"Empty-ctx Gold EN bypassed is_en_leaked: {g}"
+        assert full_guard.is_en_sample_leaked("", g["src"], g["tgt"]), f"Empty-ctx Gold EN bypassed sample guard: {g}"
+    for g in gold_en:
+        assert full_guard.is_en_leaked(g["left_ctx"], g["tgt"]), f"Gold EN bypassed is_en_leaked: {g}"
+        assert full_guard.is_en_sample_leaked(g["left_ctx"], g["src"], g["tgt"]), f"Gold EN bypassed sample guard: {g}"
+
+    ro_clean_prefix_gold = [g for g in gold_ro if g["category"] == "clean_prefix"]
+    assert len(ro_clean_prefix_gold) == 25, f"Expected 25 Gold RO clean_prefix cases, got {len(ro_clean_prefix_gold)}"
+    for g in ro_clean_prefix_gold:
+        assert full_guard.is_ro_sample_leaked(g["src"], g["tgt"]), f"Gold RO clean_prefix bypassed sample guard: {g}"
+    for g in gold_ro:
+        assert full_guard.is_ro_sample_leaked(g["src"], g["tgt"]), f"Gold RO bypassed sample guard: {g}"
+
+    # 20,000 dynamic noise + post-context-dropout leak stress test
     high_freq_en = frozenset(list(sorted(clean_vocab))[:30_000])
     en_prefix = frozenset(w[:k] for w in high_freq_en for k in range(2, min(len(w), 8)))
     high_freq_kana = frozenset(["かわ", "かま", "なかの", "ながの", "たけだ", "たけた"])
 
-    sample_words = [w for w in sorted(clean_vocab) if 3 <= len(w) <= 14][:5_000]
+    # Specifically hammer context-dropout on actual Gold EN target words (with valid non-empty left_ctx)
+    gold_en_words = sorted({g["tgt"] for g in empty_ctx_gold_en if g["tgt"] in clean_vocab})
     for i in range(10_000):
-        w = sample_words[i % len(sample_words)]
-        ctx = "i_went_to" if i % 2 == 0 else ""
-        res = generate_en_sample(w, ctx, rng, high_freq_en, en_prefix)
-        assert res, "Empty EN noise sample"
+        w = gold_en_words[i % len(gold_en_words)]
+        res = generate_en_sample(w, "i_really_like", rng, high_freq_en, en_prefix, context_dropout_prob=0.50, leak_guard=full_guard)
         for sp in res:
             assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+            assert not full_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt), f"Post-dropout Gold EN leak: {sp}"
             if sp.src != sp.tgt and not sp.left_ctx and sp.src in high_freq_en:
                 assert "'" in sp.tgt and sp.tgt.replace("'", "") == sp.src
             if sp.src != sp.tgt and not ("'" in sp.tgt and sp.tgt.replace("'", "") == sp.src):
                 assert not (len(sp.src) < len(sp.tgt) and sp.tgt.startswith(sp.src)), f"Trailing EN omit: {sp}"
 
+    # Specifically hammer clean_prefix & noisy generation on Japanese phrases starting with Gold RO prefixes
+    ro_hammer_kanas = [
+        "ありがとうございます", "こんにちはみなさん", "おはようございます", "よろしくおねがいいたします",
+        "おつかれさまでした", "きょうはいいおてんき", "あしたのあさ", "わたしのともだち",
+        "だいじょうぶですか", "ほんとうにうれしい", "しんかんせんにのる", "すけじゅーるかくにん",
+        "ぷろじぇくとをすすめる", "かくにんをおねがいします", "れんらくをまっています", "りょうかいしましたよ",
+    ]
     for i in range(10_000):
-        k = test_kanas[i % len(test_kanas)]
-        res = generate_ro_sample(k, rng, high_freq_kana)
-        assert res, "Empty RO noise sample"
+        k = ro_hammer_kanas[i % len(ro_hammer_kanas)]
+        res = generate_ro_sample(k, rng, high_freq_kana, leak_guard=full_guard)
         for sp in res:
             assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+            assert not full_guard.is_ro_sample_leaked(sp.src, sp.tgt), f"Generated Gold RO leak: {sp}"
             if sp.src != sp.tgt:
                 rk = romaji_to_kana(sp.src)
                 assert rk != romaji_to_kana(sp.tgt)
                 assert not (sp.src.startswith(sp.tgt) and sp.src[-1] not in "aiueo"), f"Trailing RO cons ins: {sp}"
                 if len(sp.src) < len(sp.tgt) and len(rk) <= 2:
                     assert not all(("\u3041" <= ch <= "\u3096") or ch == "ー" for ch in rk), f"Short RO omit: {sp}"
-    print("[6] Dynamic noise stress test (20,000 samples, 0 collisions, 100% round-trip): PASSED")
+    print("[6] Dynamic noise & post-dropout leak stress test (20,000 samples, 0 leaks, 0 collisions): PASSED")
+    print("[7] EvalLeakGuard: ALL 224 empty-ctx Gold EN + ALL 25 Gold RO clean_prefix + post-dropout blocked: PASSED")
 
-    # Leak guard check (including empty left_ctx exact match!)
-    lg = EvalLeakGuard()
-    lg.register_en_eval_pairs([("i_went_to", "school"), ("", "tomorrow")])
-    lg.register_ro_eval_kana(["あしたのよていをかくにんする"])
-    assert lg.is_en_leaked("i_went_to", "school")
-    assert lg.is_en_leaked("", "tomorrow")
-    assert not lg.is_en_leaked("see_you", "tomorrow")
-    assert not lg.is_en_leaked("she_went_to", "work")
-    assert lg.is_ro_leaked("あしたのよていをかくにんする")
-    assert not lg.is_ro_leaked("きょうはいいおてんきですね")
-    print("[7] EvalLeakGuard exact (incl. empty ctx) & N-gram check: PASSED")
+    # Gate 0 completeness MUST fail on empty or underfilled dataset!
+    empty_rep = run_qa_audit_on_records([], [], expected_en_min=10, expected_ro_min=10)
+    assert not empty_rep["all_passed"], "Empty corpus must NEVER pass QA!"
+    assert not empty_rep["gates"]["gate0_completeness"]["passed"], "Gate 0 must FAIL on 0 rows!"
+    print("[8] Gate 0 Completeness rejection on 0-row / underfilled corpus: PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 

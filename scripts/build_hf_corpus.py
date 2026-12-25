@@ -41,8 +41,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300, write_gold_benchmarks
-from qwerty_typo.leak_guard import EvalLeakGuard
-from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_records
+from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
+from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_iterables
 from qwerty_typo.resources import (
     EN_MINIMAL_PAIRS,
     JA_GUARD_TEMPLATES,
@@ -584,102 +584,255 @@ def generate_ro_guard_rows(target_n: int, rng: random.Random) -> list[dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# HF Batch Commit uploader (zero local disk accumulation)
+# Atomic QA-Before-Publish HF Uploader (zero failed data & zero mixed shards!)
 # ---------------------------------------------------------------------------
 
-class HFShardUploader:
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class AtomicHFPublisher:
+    """Guarantees two strict production invariants:
+      1. NEVER mixes old and new shards (fail-fast if target prefix exists without --overwrite;
+         deletes obsolete files in the same atomic publish commit when --overwrite is set).
+      2. NEVER publishes to the target prefix until 100% full-corpus 8-Gate QA passes!
+         - In `local_stage=True` (smoke/pilot): keeps all files in /tmp until QA passes,
+           then publishes in ONE single atomic commit.
+         - In `local_stage=False` (full 45M): batch-uploads shards to an isolated `_staging/<run_id>/`
+           prefix, runs full-corpus streaming QA, and atomically promotes to `<path_prefix>` via
+           server-side `CommitOperationCopy` + deletes obsolete & staging files ONLY if QA passes.
+    """
+
     def __init__(
         self,
         repo_id: Optional[str],
         path_prefix: str,
         dry_run_dir: Optional[Path] = None,
         batch_size: int = 8,
+        overwrite: bool = False,
+        local_stage: bool = True,
     ) -> None:
         self.repo_id = repo_id
         self.path_prefix = path_prefix.strip("/")
         self.dry_run_dir = dry_run_dir
         self.batch_size = batch_size
-        self.pending: list[tuple[Path, str]] = []
-        self.existing_files: set[str] = set()
+        self.overwrite = overwrite
+        self.local_stage = local_stage
+        self.run_id = time.strftime("%Y%m%d_%H%M%S")
+        self.staging_prefix = f"_staging/{self.path_prefix}_{self.run_id}"
         self.api: Any = None
+        self.existing_target_files: list[str] = []
+
+        # Track staged files: rel_path -> (local_path_or_None, staged_remote_path_or_None, sha256, size_bytes)
+        self.records: dict[str, tuple[Optional[Path], Optional[str], str, int]] = {}
+        self.pending_staging: list[tuple[Path, str]] = []
         self.total_uploaded_bytes = 0
         self.total_commits = 0
 
         if self.dry_run_dir is not None:
+            target_root = self.dry_run_dir / self.path_prefix if self.path_prefix else self.dry_run_dir
+            if target_root.exists():
+                existing = [str(p.relative_to(self.dry_run_dir)) for p in target_root.rglob("*") if p.is_file()]
+                if existing and not self.overwrite:
+                    raise RuntimeError(
+                        f"Target dry-run prefix '{self.path_prefix}' already contains {len(existing)} files. "
+                        "Refusing to mix old and new shards. Pass --overwrite to replace atomically or choose a new --path-prefix."
+                    )
+                self.existing_target_files = sorted(existing)
             self.dry_run_dir.mkdir(parents=True, exist_ok=True)
         elif self.repo_id:
             from huggingface_hub import HfApi
 
             self.api = HfApi()
             self.api.create_repo(repo_id=self.repo_id, repo_type="dataset", private=True, exist_ok=True)
-            self.existing_files = set(self.api.list_repo_files(repo_id=self.repo_id, repo_type="dataset"))
-
-        self.overwrite = False
+            all_files = sorted(self.api.list_repo_files(repo_id=self.repo_id, repo_type="dataset"))
+            pfx = f"{self.path_prefix}/" if self.path_prefix else ""
+            existing = [f for f in all_files if (f.startswith(pfx) if pfx else not f.startswith("_staging/"))]
+            if existing and not self.overwrite:
+                raise RuntimeError(
+                    f"Target prefix '{self.path_prefix}' already exists on {self.repo_id} ({len(existing)} files). "
+                    "Refusing to mix old and new shards. Pass --overwrite to replace atomically after QA passes, "
+                    "or choose a new --path-prefix."
+                )
+            self.existing_target_files = existing
 
     def remote_path(self, rel: str) -> str:
         rel = rel.lstrip("/")
         return f"{self.path_prefix}/{rel}" if self.path_prefix else rel
 
-    def already_exists(self, rel: str) -> bool:
-        if self.overwrite:
-            return False
-        rp = self.remote_path(rel)
-        if self.dry_run_dir is not None:
-            return (self.dry_run_dir / rp).exists()
-        return rp in self.existing_files
+    def staging_remote_path(self, rel: str) -> str:
+        rel = rel.lstrip("/")
+        return f"{self.staging_prefix}/{rel}"
 
-    def stage_file(self, local_path: Path, rel: str, delete_after_flush: bool = True) -> None:
-        rp = self.remote_path(rel)
-        if self.dry_run_dir is not None:
-            dest = self.dry_run_dir / rp
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(local_path, dest)
-            self.total_uploaded_bytes += dest.stat().st_size
-            if delete_after_flush and local_path.exists():
-                local_path.unlink()
-            return
-        self.pending.append((local_path, rp))
-        if len(self.pending) >= self.batch_size:
-            self.flush(commit_message=f"Add {len(self.pending)} shards under {self.path_prefix}")
-
-    def flush(self, commit_message: str) -> None:
-        if not self.pending or self.dry_run_dir is not None:
-            return
-        from huggingface_hub import CommitOperationAdd
-
-        ops = [
-            CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(lp))
-            for lp, rp in self.pending
-        ]
-        batch_bytes = sum(lp.stat().st_size for lp, _ in self.pending)
+    def _create_commit_with_retry(self, operations: list[Any], commit_message: str) -> None:
         for attempt in range(5):
             try:
                 self.api.create_commit(
                     repo_id=self.repo_id,
                     repo_type="dataset",
-                    operations=ops,
+                    operations=operations,
                     commit_message=commit_message,
                 )
-                break
+                self.total_commits += 1
+                return
             except Exception as e:
                 wait = min(90, 10 * (2**attempt))
-                print(f"[WARN] HF create_commit failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...", flush=True)
+                print(
+                    f"[WARN] HF create_commit failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...",
+                    flush=True,
+                )
                 time.sleep(wait)
-        else:
-            raise RuntimeError("HF create_commit failed after 5 retries")
+        raise RuntimeError(f"HF create_commit failed after 5 retries: {commit_message}")
 
+    def stage_file(self, local_path: Path, rel: str, keep_local: bool = False) -> None:
+        rel = rel.lstrip("/")
+        sha = _file_sha256(local_path)
+        size = local_path.stat().st_size
+        if self.dry_run_dir is not None or self.local_stage:
+            # Keep staged locally in tmp_dir until QA passes (0 HF mutations before QA!)
+            self.records[rel] = (local_path, None, sha, size)
+            return
+        # Full mode: upload large parquet shards to isolated `_staging/` prefix to keep /tmp tiny
+        if keep_local or not rel.endswith(".parquet"):
+            self.records[rel] = (local_path, None, sha, size)
+            return
+        st_rp = self.staging_remote_path(rel)
+        self.records[rel] = (None, st_rp, sha, size)
+        self.pending_staging.append((local_path, st_rp))
+        if len(self.pending_staging) >= self.batch_size:
+            self.flush_staging()
+
+    def flush_staging(self) -> None:
+        if not self.pending_staging or self.dry_run_dir is not None or self.local_stage:
+            return
+        from huggingface_hub import CommitOperationAdd
+
+        ops = [
+            CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(lp))
+            for lp, rp in self.pending_staging
+        ]
+        batch_bytes = sum(lp.stat().st_size for lp, _ in self.pending_staging)
+        self._create_commit_with_retry(
+            ops,
+            f"Stage {len(self.pending_staging)} shards under {self.staging_prefix}",
+        )
         self.total_uploaded_bytes += batch_bytes
-        self.total_commits += 1
-        for lp, rp in self.pending:
-            self.existing_files.add(rp)
+        for lp, _ in self.pending_staging:
             if lp.exists():
                 lp.unlink()
         print(
-            f"[HF] Committed {len(self.pending)} files ({batch_bytes / (1024*1024):.1f} MB) -> {self.repo_id} "
-            f"(total commits={self.total_commits}, total={self.total_uploaded_bytes / (1024*1024):.1f} MB)",
+            f"[HF-STAGE] Staged {len(self.pending_staging)} files ({batch_bytes / (1024*1024):.1f} MB) -> "
+            f"{self.staging_prefix} (total={self.total_uploaded_bytes / (1024*1024):.1f} MB)",
             flush=True,
         )
-        self.pending.clear()
+        self.pending_staging.clear()
+
+    def iter_staged_parquet_rows(self, prefix_rel: str, scratch_dir: Path) -> Iterator[dict[str, Any]]:
+        """Stream 100% of rows from all staged parquet shards matching `prefix_rel` (local or `_staging/`)."""
+        matched = sorted(r for r in self.records if r.startswith(prefix_rel) and r.endswith(".parquet"))
+        for rel in matched:
+            lp, st_rp, _, _ = self.records[rel]
+            if lp is not None and lp.is_file():
+                tbl = pq.read_table(lp)
+                for row in tbl.to_pylist():
+                    yield row
+            elif st_rp is not None and self.repo_id:
+                from huggingface_hub import hf_hub_download
+
+                dl = Path(
+                    hf_hub_download(
+                        repo_id=self.repo_id,
+                        repo_type="dataset",
+                        filename=st_rp,
+                        local_dir=str(scratch_dir),
+                    )
+                )
+                try:
+                    tbl = pq.read_table(dl)
+                    for row in tbl.to_pylist():
+                        yield row
+                finally:
+                    dl.unlink(missing_ok=True)
+
+    def record_qa_failure(self, qa_path: Path) -> None:
+        """Record failure diagnostics in `_staging/` ONLY (live target prefix stays 100% untouched!)."""
+        if self.dry_run_dir is not None or self.local_stage or not self.repo_id:
+            print(f"[QA-FAIL] Target '{self.path_prefix}' was NOT modified (0 HF commits).", flush=True)
+            return
+        from huggingface_hub import CommitOperationAdd
+
+        self._create_commit_with_retry(
+            [CommitOperationAdd(path_in_repo=self.staging_remote_path("FAILED_QA.json"), path_or_fileobj=str(qa_path))],
+            f"Record QA failure diagnostics under {self.staging_prefix} (live {self.path_prefix} untouched)",
+        )
+
+    def publish_atomically(self, commit_message: str) -> None:
+        """Publish ALL verified files to `path_prefix` in ONE atomic commit (replacing any obsolete files)."""
+        self.flush_staging()
+        new_target_paths = {self.remote_path(rel) for rel in self.records}
+
+        if self.dry_run_dir is not None:
+            # Clean obsolete files under dry-run target prefix
+            for old_rel in self.existing_target_files:
+                if old_rel not in new_target_paths:
+                    (self.dry_run_dir / old_rel).unlink(missing_ok=True)
+            for rel, (lp, _, _, size) in sorted(self.records.items()):
+                assert lp is not None and lp.is_file()
+                dest = self.dry_run_dir / self.remote_path(rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(lp, dest)
+                self.total_uploaded_bytes += size
+            print(
+                f"[DRY-RUN] Atomically published {len(self.records)} files "
+                f"({self.total_uploaded_bytes / (1024*1024):.2f} MB) -> {self.dry_run_dir / self.path_prefix}",
+                flush=True,
+            )
+            return
+
+        from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete
+
+        ops: list[Any] = []
+        # 1. Delete obsolete files under target prefix so old and new shards can NEVER coexist
+        for old_rp in self.existing_target_files:
+            if old_rp not in new_target_paths:
+                ops.append(CommitOperationDelete(path_in_repo=old_rp))
+
+        # 2. Add/Copy all verified files into target prefix
+        staged_to_cleanup: list[str] = []
+        upload_bytes = 0
+        for rel, (lp, st_rp, _, size) in sorted(self.records.items()):
+            target_rp = self.remote_path(rel)
+            if lp is not None and lp.is_file():
+                ops.append(CommitOperationAdd(path_in_repo=target_rp, path_or_fileobj=str(lp)))
+                upload_bytes += size
+            elif st_rp is not None:
+                ops.append(CommitOperationCopy(src_path_in_repo=st_rp, path_in_repo=target_rp))
+                staged_to_cleanup.append(st_rp)
+            else:
+                raise RuntimeError(f"Missing staged file source for {rel}")
+
+        # 3. Clean up temporary `_staging/` entries in the exact same atomic commit
+        for st_rp in staged_to_cleanup:
+            ops.append(CommitOperationDelete(path_in_repo=st_rp))
+
+        self._create_commit_with_retry(ops, commit_message)
+        self.total_uploaded_bytes += upload_bytes
+        print(
+            f"[HF-PUBLISH] Atomically published {len(self.records)} verified files -> "
+            f"{self.repo_id}/{self.path_prefix} (commits={self.total_commits}, "
+            f"uploaded={self.total_uploaded_bytes / (1024*1024):.2f} MB)",
+            flush=True,
+        )
+
+    def file_checksums(self) -> dict[str, dict[str, Any]]:
+        return {
+            rel: {"sha256": sha, "bytes": size}
+            for rel, (_, _, sha, size) in sorted(self.records.items())
+        }
 
 
 def _write_parquet_zstd(rows: list[dict[str, Any]], schema: pa.Schema, out_path: Path) -> None:
@@ -728,33 +881,38 @@ def run_build(args: argparse.Namespace) -> None:
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="sumire_qwerty_build_"))
     try:
-        uploader = HFShardUploader(
+        uploader = AtomicHFPublisher(
             repo_id=None if args.dry_run_dir else args.hf_repo,
             path_prefix=path_prefix,
             dry_run_dir=Path(args.dry_run_dir) if args.dry_run_dir else None,
             batch_size=args.batch_commit_size,
+            overwrite=bool(args.overwrite),
+            local_stage=(args.mode != "full"),
         )
-        uploader.overwrite = bool(args.overwrite)
 
-        # 1. Register Gold 600 + External eval sets into LeakGuard FIRST
-        leak_guard = EvalLeakGuard()
+        # 1. Register ALL 300 Gold EN (incl. ALL 224 empty-ctx!) + ALL 300 Gold RO (incl. ALL 25 clean_prefix!)
+        #    + any optional external real-typo eval sets into LeakGuard FIRST.
         gold_dir = tmp_dir / "eval"
         gold_en_path, gold_ro_path = write_gold_benchmarks(gold_dir)
         gold_en = build_gold_en_300()
         gold_ro = build_gold_ro_300()
-        leak_guard.register_en_eval_pairs((g["left_ctx"], g["tgt"]) for g in gold_en if g["left_ctx"])
-        leak_guard.register_ro_eval_kana(romaji_to_kana(g["tgt"]) for g in gold_ro if g["category"] != "clean_prefix")
-        uploader.stage_file(gold_en_path, "eval/gold_en_300.jsonl")
-        uploader.stage_file(gold_ro_path, "eval/gold_ro_300.jsonl")
+        leak_guard = build_eval_leak_guard(
+            gold_en=gold_en,
+            gold_ro=gold_ro,
+            external_en_files=args.external_eval_en,
+            external_ro_files=args.external_eval_ro,
+        )
+        uploader.stage_file(gold_en_path, "eval/gold_en_300.jsonl", keep_local=True)
+        uploader.stage_file(gold_ro_path, "eval/gold_ro_300.jsonl", keep_local=True)
 
         # Stage vocabs & NOTICE
         vocab_dir = tmp_dir / "meta"
         save_vocabs(vocab_dir)
-        uploader.stage_file(vocab_dir / "char_vocab.json", "meta/char_vocab.json")
-        uploader.stage_file(vocab_dir / "tag_vocab.json", "meta/tag_vocab.json")
+        uploader.stage_file(vocab_dir / "char_vocab.json", "meta/char_vocab.json", keep_local=True)
+        uploader.stage_file(vocab_dir / "tag_vocab.json", "meta/tag_vocab.json", keep_local=True)
         notice_copy = tmp_dir / "NOTICE"
         shutil.copy2(REPO_ROOT / "NOTICE", notice_copy)
-        uploader.stage_file(notice_copy, "NOTICE")
+        uploader.stage_file(notice_copy, "NOTICE", keep_local=True)
 
         # 2. Resolve explicit Parquet shard lists (Val uses file 0; Train uses files 1+ for physical isolation!)
         fineweb_en_uris: list[str] = []
@@ -814,7 +972,7 @@ def run_build(args: argparse.Namespace) -> None:
         leak_guard.register_en_eval_pairs((r["left_ctx"], r["word"]) for r in val_en_rows)
         val_en_path = tmp_dir / "val_en.parquet"
         _write_parquet_zstd(val_en_rows, EN_SCHEMA, val_en_path)
-        uploader.stage_file(val_en_path, "eval/val_en.parquet")
+        uploader.stage_file(val_en_path, "eval/val_en.parquet", keep_local=True)
 
         # 4. Build Train EN shards with online Zipf cap(w) + 100% deduplication
         print(f"[EN] Building Train EN ({en_target:,} rows, shard={shard_size:,})...", flush=True)
@@ -823,8 +981,6 @@ def run_build(args: argparse.Namespace) -> None:
         en_buf: list[dict[str, Any]] = []
         en_shard_idx = 0
         en_written = 0
-        en_qa_sample: list[dict[str, Any]] = []
-        qa_sample_cap = 30_000
 
         def _flush_en_shard(force: bool = False) -> None:
             nonlocal en_shard_idx, en_written
@@ -832,13 +988,9 @@ def run_build(args: argparse.Namespace) -> None:
                 chunk = en_buf[:shard_size]
                 del en_buf[: len(chunk)]
                 rel = f"en_train/shard_{en_shard_idx:04d}.parquet"
-                if not uploader.already_exists(rel):
-                    p = tmp_dir / f"en_shard_{en_shard_idx:04d}.parquet"
-                    _write_parquet_zstd(chunk, EN_SCHEMA, p)
-                    uploader.stage_file(p, rel)
-                if len(en_qa_sample) < qa_sample_cap:
-                    need = min(len(chunk), qa_sample_cap - len(en_qa_sample))
-                    en_qa_sample.extend(rng.sample(chunk, need))
+                p = tmp_dir / f"en_shard_{en_shard_idx:04d}.parquet"
+                _write_parquet_zstd(chunk, EN_SCHEMA, p)
+                uploader.stage_file(p, rel)
                 en_written += len(chunk)
                 en_shard_idx += 1
                 print(f"[EN] Progress: {en_written:,}/{en_target:,} (unique_pairs={len(en_seen_hashes):,}, unique_words={len(en_counts):,})", flush=True)
@@ -909,7 +1061,7 @@ def run_build(args: argparse.Namespace) -> None:
                         if en_written + len(en_buf) >= en_target or src_added >= src_limit:
                             break
         _flush_en_shard(force=True)
-        uploader.flush("Commit English shards")
+        uploader.flush_staging()
 
         # 5. Build Val RO + Train RO via parallel SudachiPy workers
         print(f"[RO] Building Val RO ({val_ro_n:,}) & Train RO ({ro_target:,}) with {args.workers} workers...", flush=True)
@@ -918,7 +1070,6 @@ def run_build(args: argparse.Namespace) -> None:
         ro_buf: list[dict[str, Any]] = []
         ro_shard_idx = 0
         ro_written = 0
-        ro_qa_sample: list[dict[str, Any]] = []
 
         def _flush_ro_shard(force: bool = False) -> None:
             nonlocal ro_shard_idx, ro_written
@@ -926,39 +1077,53 @@ def run_build(args: argparse.Namespace) -> None:
                 chunk = ro_buf[:shard_size]
                 del ro_buf[: len(chunk)]
                 rel = f"ro_train/shard_{ro_shard_idx:04d}.parquet"
-                if not uploader.already_exists(rel):
-                    p = tmp_dir / f"ro_shard_{ro_shard_idx:04d}.parquet"
-                    _write_parquet_zstd(chunk, RO_SCHEMA, p)
-                    uploader.stage_file(p, rel)
-                if len(ro_qa_sample) < qa_sample_cap:
-                    need = min(len(chunk), qa_sample_cap - len(ro_qa_sample))
-                    ro_qa_sample.extend(rng.sample(chunk, need))
+                p = tmp_dir / f"ro_shard_{ro_shard_idx:04d}.parquet"
+                _write_parquet_zstd(chunk, RO_SCHEMA, p)
+                uploader.stage_file(p, rel)
                 ro_written += len(chunk)
                 ro_shard_idx += 1
                 print(f"[RO] Progress: {ro_written:,}/{ro_target:,} (unique={len(ro_seen_hashes):,})", flush=True)
 
         if args.offline_synth_smoke:
             base_kanas = [
-                "ありがとう", "こんにちは", "おはよう", "おつかれさまです", "よろしくおねがいします",
-                "きょうはあめがふっている", "あしたのよていをかくにんする", "らーめんをたべる",
-                "こーひーをのむ", "しんかんせん", "すけじゅーる", "ぷろじぇくと", "きゃんせる",
-                "うちあわせ", "しゅっちょう", "だいじょうぶ", "ほんとうにありがとう", "がっこうにいく",
+                "ありがとうございます", "こんにちはみなさん", "おはようございます", "おつかれさまでした", "よろしくおねがいいたします",
+                "きょうはあめがふっています", "あしたのよていをかくにんします", "らーめんをたべにいく",
+                "こーひーをのんでいます", "しんかんせんにのる", "すけじゅーるをちょうせいする", "ぷろじぇくとをすすめる",
+                "うちあわせをはじめる", "しゅっちょうのじゅんび", "だいじょうぶですか", "ほんとうにありがたい",
             ]
-            for i in range(val_ro_n):
-                k = base_kanas[i % len(base_kanas)] + ("よ" if i >= len(base_kanas) else "")
-                if not leak_guard.is_ro_leaked(k):
-                    val_ro_rows.append({"kana": k, "source": SRC_RO_FINEWEB2, "len_bucket": 1, "is_guard": False})
+            suffixes = ("ね", "よ", "か", "かな", "よね", "ですね", "ですよ", "でした", "ます", "ました")
+            for i in range(val_ro_n * 3):
+                if len(val_ro_rows) >= val_ro_n:
+                    break
+                k = base_kanas[i % len(base_kanas)] + suffixes[(i // len(base_kanas)) % len(suffixes)] + (
+                    "" if i < len(base_kanas) * len(suffixes) else "い" * ((i // (len(base_kanas) * len(suffixes))) % 3)
+                )
+                h = hashlib.blake2b(k.encode("utf-8"), digest_size=12).digest()
+                if h in ro_seen_hashes or leak_guard.is_ro_leaked(k):
+                    continue
+                ro_seen_hashes.add(h)
+                val_ro_rows.append({"kana": k, "source": SRC_RO_FINEWEB2, "len_bucket": 1, "is_guard": False})
             leak_guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows)
             val_ro_path = tmp_dir / "val_ro.parquet"
             _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
-            uploader.stage_file(val_ro_path, "eval/val_ro.parquet")
+            uploader.stage_file(val_ro_path, "eval/val_ro.parquet", keep_local=True)
 
-            for row in generate_ro_guard_rows(ro_target, rng):
-                if not leak_guard.is_ro_leaked(row["kana"]):
-                    ro_buf.append(row)
-                    if len(ro_buf) >= shard_size:
-                        _flush_ro_shard()
+            for i in range(ro_target * 5):
+                if ro_written + len(ro_buf) >= ro_target:
+                    break
+                name = JA_PROPER_NOUN_SURNAMES[i % len(JA_PROPER_NOUN_SURNAMES)]
+                place = JA_PROPER_NOUN_PLACES[(i // len(JA_PROPER_NOUN_SURNAMES)) % len(JA_PROPER_NOUN_PLACES)]
+                tail = suffixes[(i // (len(JA_PROPER_NOUN_SURNAMES) * len(JA_PROPER_NOUN_PLACES))) % len(suffixes)]
+                k = f"{name}さんは{place}へいく{tail}"
+                h = hashlib.blake2b(k.encode("utf-8"), digest_size=12).digest()
+                if h in ro_seen_hashes or leak_guard.is_ro_leaked(k):
+                    continue
+                ro_seen_hashes.add(h)
+                ro_buf.append({"kana": k, "source": SRC_RO_GUARD, "len_bucket": 1, "is_guard": True})
+                if len(ro_buf) >= shard_size:
+                    _flush_ro_shard()
             _flush_ro_shard(force=True)
+            uploader.flush_staging()
         else:
             # First add curated Japanese guard rows
             ro_guard_target = max(150, int(ro_target * 0.05))
@@ -983,7 +1148,7 @@ def run_build(args: argparse.Namespace) -> None:
             leak_guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows)
             val_ro_path = tmp_dir / "val_ro.parquet"
             _write_parquet_zstd(val_ro_rows, RO_SCHEMA, val_ro_path)
-            uploader.stage_file(val_ro_path, "eval/val_ro.parquet")
+            uploader.stage_file(val_ro_path, "eval/val_ro.parquet", keep_local=True)
 
             # Add guard rows after Val is registered (strictly deduplicated through ro_seen_hashes!)
             for row in ro_guard_rows:
@@ -1053,40 +1218,96 @@ def run_build(args: argparse.Namespace) -> None:
                     on_slices=_on_train_ro_slices,
                 )
             _flush_ro_shard(force=True)
-            uploader.flush("Commit Romaji shards")
+            uploader.flush_staging()
 
-        # 6. Run automated 6-Gate QA audit on collected samples
-        print("[QA] Running automated 6-gate QA audit...", flush=True)
-        qa_report = run_qa_audit_on_records(
-            en_rows=en_qa_sample,
-            ro_rows=ro_qa_sample,
+        # Release build hash tables before full-corpus streaming QA
+        en_seen_hashes.clear()
+        ro_seen_hashes.clear()
+        gc.collect()
+
+        # 6. Run FULL-CORPUS 8-Gate QA audit across 100% of ALL staged shards BEFORE publishing to target prefix!
+        print(
+            f"[QA] Running FULL-CORPUS 8-gate QA audit over 100% of staged rows "
+            f"(EN={en_written:,}, RO={ro_written:,}) BEFORE publishing to '{path_prefix}'...",
+            flush=True,
+        )
+        qa_scratch = tmp_dir / "qa_dl"
+        qa_scratch.mkdir(parents=True, exist_ok=True)
+        qa_report = run_qa_audit_on_iterables(
+            en_rows_iter=uploader.iter_staged_parquet_rows("en_train/", qa_scratch),
+            ro_rows_iter=uploader.iter_staged_parquet_rows("ro_train/", qa_scratch),
             val_en_rows=val_en_rows,
             val_ro_rows=val_ro_rows,
-            noise_sample_n=min(20_000, len(en_qa_sample) + len(ro_qa_sample)),
+            expected_en_min=en_target,
+            expected_ro_min=ro_target,
+            expected_val_en_min=val_en_n,
+            expected_val_ro_min=val_ro_n,
+            noise_sample_n=min(20_000, en_written + ro_written),
             seed=args.seed,
+            external_en_files=args.external_eval_en,
+            external_ro_files=args.external_eval_ro,
         )
         qa_report["build_meta"] = {
             "mode": args.mode,
             "path_prefix": path_prefix,
+            "en_target": en_target,
+            "ro_target": ro_target,
             "en_written": en_written,
             "ro_written": ro_written,
             "en_shards": en_shard_idx,
             "ro_shards": ro_shard_idx,
             "val_en": len(val_en_rows),
             "val_ro": len(val_ro_rows),
+            "seed": args.seed,
             "elapsed_sec": round(time.time() - t0, 1),
             "leak_guard_build_summary": leak_guard.summary.to_dict(),
         }
         qa_path = tmp_dir / "qa_audit_report.json"
         qa_path.write_text(json.dumps(qa_report, ensure_ascii=False, indent=2), encoding="utf-8")
-        uploader.stage_file(qa_path, "audit/qa_audit_report.json")
-        uploader.flush("Commit QA audit report & metadata")
 
         print(json.dumps({k: v for k, v in qa_report.items() if k != "inspection_samples"}, ensure_ascii=False, indent=2))
         if not qa_report["all_passed"]:
-            print("[QA] FAILED: One or more QA gates did not pass! Inspect audit/qa_audit_report.json.", file=sys.stderr)
+            uploader.record_qa_failure(qa_path)
+            print(
+                f"[QA] FAILED: One or more of the 8 QA gates did not pass! "
+                f"Target prefix '{path_prefix}' was NOT modified.",
+                file=sys.stderr,
+            )
             sys.exit(2)
-        print(f"[DONE] Build & QA PASSED in {time.time() - t0:.1f}s (EN={en_written:,}, RO={ro_written:,})", flush=True)
+
+        # 7. QA PASSED -> write MANIFEST.json + qa_audit_report.json and publish ATOMICALLY!
+        uploader.stage_file(qa_path, "audit/qa_audit_report.json", keep_local=True)
+        git_sha = ""
+        try:
+            import subprocess
+            git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
+        except Exception:
+            pass
+        manifest = {
+            "schema_version": 2,
+            "git_sha": git_sha,
+            "mode": args.mode,
+            "path_prefix": path_prefix,
+            "seed": args.seed,
+            "qa_all_passed": True,
+            "counts": {
+                "en_rows": en_written,
+                "ro_rows": ro_written,
+                "val_en_rows": len(val_en_rows),
+                "val_ro_rows": len(val_ro_rows),
+                "en_shards": en_shard_idx,
+                "ro_shards": ro_shard_idx,
+            },
+            "files": uploader.file_checksums(),
+        }
+        manifest_path = tmp_dir / "MANIFEST.json"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        uploader.stage_file(manifest_path, "MANIFEST.json", keep_local=True)
+
+        uploader.publish_atomically(
+            commit_message=f"Publish QA-verified {args.mode} corpus under {path_prefix} (EN={en_written:,}, RO={ro_written:,})"
+        )
+        print(f"[DONE] Build, Full-Corpus 8-Gate QA & Atomic Publish PASSED in {time.time() - t0:.1f}s (EN={en_written:,}, RO={ro_written:,})", flush=True)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         gc.collect()
@@ -1101,7 +1322,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--offline-synth-smoke", action="store_true", help="Offline synthetic smoke test (no HF download)")
     p.add_argument("--workers", type=int, default=max(2, min(8, os.cpu_count() or 2)))
     p.add_argument("--batch-commit-size", type=int, default=8)
-    p.add_argument("--overwrite", action="store_true", help="Overwrite existing shards on HF instead of skipping")
+    p.add_argument("--overwrite", action="store_true", help="Atomically replace existing prefix ONLY AFTER QA passes")
+    p.add_argument("--external-eval-en", action="append", default=[], help="Optional external EN eval file (.jsonl/.txt) to block")
+    p.add_argument("--external-eval-ro", action="append", default=[], help="Optional external RO eval file (.jsonl/.txt) to block")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 

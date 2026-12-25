@@ -1,32 +1,38 @@
-"""Automated 7-Gate Data Quality Assurance (QA) suite for Sumire QWERTY corpus.
+"""Automated Full-Corpus 8-Gate Data Quality Assurance (QA) suite for Sumire QWERTY corpus.
 
-Checks:
+Checks (streaming 100% of ALL rows across ALL shards for completeness, integrity, distribution,
+global cross-shard deduplication, and zero-leak verification):
+  Gate 0: Completeness & Non-Empty Count Gate (rejects 0-row or underfilled corpora!)
   Gate 1: Human-inspection sample export (EN clean, RO clean, EN noisy, RO noisy)
-  Gate 2: Character-set & Lexicon integrity (0 disallowed chars, 0 OOV EN, 0 deny-list misspellings)
-  Gate 3: Vocabulary coverage & Zipf balance (Top-100 share <= 15%, strong Rank 1..30k coverage)
+  Gate 2: Character-set & Lexicon integrity on 100% of rows (0 disallowed chars, 0 OOV EN, 0 deny-list)
+  Gate 3: Vocabulary coverage & Zipf balance on 100% of rows (Top-100 share <= 15%, strong coverage)
   Gate 4: Dynamic noise & Edit-Tag Round-Trip (100.000% round-trip, 0.000% equiv-romaji collision,
           0.000% context-free high-freq real-word collision)
   Gate 5: Python <-> Kotlin Golden parity check (50 normalization / romaji / tag cases)
-  Gate 6: Zero-leak & Zero-duplicate check against Gold 600 + Fixed Val (incl. empty left_ctx!)
+  Gate 6: Zero-leak, Global Cross-Shard Zero-Duplicate & Post-Dropout Generated Eval Zero-Overlap
+          (guards ALL 300 Gold EN incl. 224 empty-ctx, ALL 300 Gold RO incl. 25 clean_prefix,
+           ALL Val EN/RO, and optional external real-typo benchmarks!)
   Gate 7: Quantitative conflict & Clean-vs-Noisy ambiguity audit on multi-draw EN/RO trajectories
+
+Zero external dependencies (stdlib only).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .gold_benchmark import build_gold_en_300, build_gold_ro_300
-from .leak_guard import EvalLeakGuard
+from .leak_guard import EvalLeakGuard, build_eval_leak_guard
 from .noise import generate_en_sample, generate_ro_sample
 from .resources import KNOWN_EN_MISSPELLINGS_DENY, load_en_clean_lexicon
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
     CHAR_TO_ID,
-    EDIT_TARGET_SET,
     apply_qwerty_tags,
     is_valid_en_word,
     normalize_en_left_context,
@@ -37,32 +43,78 @@ HIRAGANA_AND_LONG = frozenset(
 )
 
 
-def run_qa_audit_on_records(
-    en_rows: list[dict[str, Any]],
-    ro_rows: list[dict[str, Any]],
+def _pair_hash(a: str, b: str = "") -> bytes:
+    return hashlib.blake2b(f"{a}\t{b}".encode("utf-8"), digest_size=12).digest()
+
+
+def _reservoir_push(buf: list[Any], item: Any, seen_n: int, cap: int, rng: random.Random) -> None:
+    if len(buf) < cap:
+        buf.append(item)
+    else:
+        j = rng.randint(0, seen_n - 1)
+        if j < cap:
+            buf[j] = item
+
+
+def run_qa_audit_on_iterables(
+    en_rows_iter: Iterable[dict[str, Any]],
+    ro_rows_iter: Iterable[dict[str, Any]],
     val_en_rows: list[dict[str, Any]] | None = None,
     val_ro_rows: list[dict[str, Any]] | None = None,
+    expected_en_min: int = 1,
+    expected_ro_min: int = 1,
+    expected_val_en_min: int = 0,
+    expected_val_ro_min: int = 0,
     noise_sample_n: int = 20_000,
+    trajectory_pool_cap: int = 15_000,
     seed: int = 42,
+    external_en_files: Iterable[str | Path] = (),
+    external_ro_files: Iterable[str | Path] = (),
 ) -> dict[str, Any]:
-    """Run all 7 automated QA gates on in-memory sample/shard records and return structured report."""
+    """Run all 8 automated QA gates streaming across 100% of ALL rows."""
     rng = random.Random(seed)
     clean_en_vocab, _, _ = load_en_clean_lexicon()
 
-    report: dict[str, Any] = {
-        "counts": {"en_rows": len(en_rows), "ro_rows": len(ro_rows)},
-        "gates": {},
-        "all_passed": True,
-    }
+    gold_en = build_gold_en_300()
+    gold_ro = build_gold_ro_300()
 
-    # --- Gate 2: Character & Lexicon Integrity ---
+    # Single-source-of-truth EvalLeakGuard: ALL 300 Gold EN (incl. 224 empty-ctx!)
+    # + ALL 300 Gold RO (incl. 25 clean_prefix!) + ALL Val EN/RO + optional external evals.
+    leak_guard = build_eval_leak_guard(
+        gold_en=gold_en,
+        gold_ro=gold_ro,
+        val_en_rows=val_en_rows,
+        val_ro_rows=val_ro_rows,
+        external_en_files=external_en_files,
+        external_ro_files=external_ro_files,
+    )
+    # Independent read-only audit guard to verify generated dynamic outputs independently
+    audit_guard = build_eval_leak_guard(
+        gold_en=gold_en,
+        gold_ro=gold_ro,
+        val_en_rows=val_en_rows,
+        val_ro_rows=val_ro_rows,
+        external_en_files=external_en_files,
+        external_ro_files=external_ro_files,
+    )
+
+    # --- Streaming pass over 100% of EN rows ---
+    en_total = 0
     en_bad_chars = 0
     en_oov = 0
     en_deny_hits = 0
     en_ctx_bad = 0
+    en_ctx_nonempty = 0
+    en_leaks = 0
+    en_dups = 0
+    en_seen_hashes: set[bytes] = set()
     en_word_counts: Counter[str] = Counter()
     en_tier_counts: Counter[int] = Counter()
-    for row in en_rows:
+    en_reservoir: list[dict[str, Any]] = []
+    res_cap = max(trajectory_pool_cap, noise_sample_n // 2, 10_000)
+
+    for row in en_rows_iter:
+        en_total += 1
         w = row["word"]
         ctx = row.get("left_ctx", "")
         if not is_valid_en_word(w):
@@ -71,17 +123,40 @@ def run_qa_audit_on_records(
             en_oov += 1
         if w in KNOWN_EN_MISSPELLINGS_DENY:
             en_deny_hits += 1
-        if ctx and any(ch not in CHAR_TO_ID for ch in ctx):
-            en_ctx_bad += 1
+        if ctx:
+            en_ctx_nonempty += 1
+            if any(ch not in CHAR_TO_ID for ch in ctx):
+                en_ctx_bad += 1
         en_word_counts[w] += 1
         en_tier_counts[int(row.get("freq_tier", -1))] += 1
 
+        h = _pair_hash(ctx, w)
+        if h in en_seen_hashes:
+            en_dups += 1
+        else:
+            en_seen_hashes.add(h)
+        if leak_guard.is_en_leaked(ctx, w):
+            en_leaks += 1
+        _reservoir_push(en_reservoir, row, en_total, res_cap, rng)
+
+    # Free EN hash set immediately before streaming RO to keep peak memory minimal
+    en_seen_hashes.clear()
+
+    # --- Streaming pass over 100% of RO rows ---
+    ro_total = 0
     ro_bad_chars = 0
     ro_roundtrip_fail = 0
+    ro_leaks = 0
+    ro_dups = 0
+    ro_seen_hashes: set[bytes] = set()
     ro_len_buckets: Counter[int] = Counter()
-    ro_archaic_hits = Counter()
+    ro_archaic_hits: Counter[str] = Counter()
     archaic_patterns = ("わたくし", "こんにち", "にっぽん")
-    for row in ro_rows:
+    ro_reservoir: list[dict[str, Any]] = []
+    high_freq_kana_list: set[str] = set()
+
+    for row in ro_rows_iter:
+        ro_total += 1
         k = row["kana"]
         if not k or any(ch not in HIRAGANA_AND_LONG for ch in k):
             ro_bad_chars += 1
@@ -94,10 +169,66 @@ def run_qa_audit_on_records(
                     continue
                 if pat in k:
                     ro_archaic_hits[pat] += 1
+            if len(k) <= 4 and len(high_freq_kana_list) < 50_000:
+                high_freq_kana_list.add(k)
         ro_len_buckets[int(row.get("len_bucket", -1))] += 1
 
+        h = _pair_hash(k)
+        if h in ro_seen_hashes:
+            ro_dups += 1
+        else:
+            ro_seen_hashes.add(h)
+        if leak_guard.is_ro_leaked(k):
+            ro_leaks += 1
+        _reservoir_push(ro_reservoir, row, ro_total, res_cap, rng)
+
+    ro_seen_hashes.clear()
+
+    val_en_n = len(val_en_rows) if val_en_rows else 0
+    val_ro_n = len(val_ro_rows) if val_ro_rows else 0
+    val_en_dups = (
+        val_en_n - len({(r.get("left_ctx", ""), r.get("word") or r["tgt"]) for r in val_en_rows})
+        if val_en_rows
+        else 0
+    )
+    val_ro_dups = val_ro_n - len({r["kana"] for r in val_ro_rows}) if val_ro_rows else 0
+
+    report: dict[str, Any] = {
+        "counts": {
+            "en_rows": en_total,
+            "ro_rows": ro_total,
+            "val_en_rows": val_en_n,
+            "val_ro_rows": val_ro_n,
+        },
+        "gates": {},
+        "all_passed": True,
+    }
+
+    # --- Gate 0: Completeness & Non-Empty Count Gate ---
+    gate0_pass = (
+        en_total >= max(1, expected_en_min)
+        and ro_total >= max(1, expected_ro_min)
+        and val_en_n >= expected_val_en_min
+        and val_ro_n >= expected_val_ro_min
+    )
+    report["gates"]["gate0_completeness"] = {
+        "passed": gate0_pass,
+        "audited_full_corpus_integrity": True,
+        "en_rows": en_total,
+        "expected_en_min": max(1, expected_en_min),
+        "ro_rows": ro_total,
+        "expected_ro_min": max(1, expected_ro_min),
+        "val_en_rows": val_en_n,
+        "expected_val_en_min": expected_val_en_min,
+        "val_ro_rows": val_ro_n,
+        "expected_val_ro_min": expected_val_ro_min,
+    }
+
+    # --- Gate 2: Character & Lexicon Integrity (100% of rows) ---
     gate2_pass = (
-        en_bad_chars == 0
+        en_total > 0
+        and ro_total > 0
+        and en_bad_chars == 0
         and en_oov == 0
         and en_deny_hits == 0
         and en_ctx_bad == 0
@@ -115,14 +246,15 @@ def run_qa_audit_on_records(
         "ro_archaic_hits": dict(ro_archaic_hits),
     }
 
-    # --- Gate 3: Vocabulary Coverage & Zipf Balance ---
+    # --- Gate 3: Vocabulary Coverage & Zipf Balance (100% of rows) ---
     top100_total = sum(c for _, c in en_word_counts.most_common(100))
-    top100_share = top100_total / max(1, len(en_rows))
+    top100_share = top100_total / max(1, en_total)
     unique_en_words = len(en_word_counts)
-    en_ctx_nonempty_ratio = sum(1 for r in en_rows if r.get("left_ctx")) / max(1, len(en_rows))
+    en_ctx_nonempty_ratio = en_ctx_nonempty / max(1, en_total)
     gate3_pass = (
-        (len(en_rows) == 0 or top100_share <= 0.15)
-        and (len(en_rows) < 50_000 or unique_en_words >= 15_000)
+        en_total > 0
+        and top100_share <= 0.15
+        and (en_total < 50_000 or unique_en_words >= 15_000)
     )
     report["gates"]["gate3_distribution"] = {
         "passed": gate3_pass,
@@ -133,24 +265,26 @@ def run_qa_audit_on_records(
         "ro_len_buckets": dict(sorted(ro_len_buckets.items())),
     }
 
-    # --- Gate 4: Dynamic Noise & Round-Trip / Collision Audit ---
+    # --- Gate 4: Dynamic Noise & Round-Trip / Collision Audit (with active EvalLeakGuard) ---
     high_freq_en = clean_en_vocab
     en_prefix_set = frozenset(
         w[:k] for w, _ in en_word_counts.most_common(30_000) for k in range(3, min(len(w), 8))
     )
-    high_freq_kana = frozenset(r["kana"] for r in ro_rows[:20_000] if len(r["kana"]) <= 4)
+    high_freq_kana = frozenset(high_freq_kana_list)
 
-    n_en_test = min(noise_sample_n // 2, len(en_rows))
-    n_ro_test = min(noise_sample_n // 2, len(ro_rows))
+    n_en_test = min(noise_sample_n // 2, len(en_reservoir))
+    n_ro_test = min(noise_sample_n // 2, len(ro_reservoir))
     roundtrip_fail = 0
     equiv_ro_collision = 0
     ctx_free_en_collision = 0
+    gen_en_eval_overlap = 0
+    gen_ro_eval_overlap = 0
     en_cat_counts: Counter[str] = Counter()
     ro_cat_counts: Counter[str] = Counter()
     sample_noisy_en: list[dict[str, str]] = []
     sample_noisy_ro: list[dict[str, str]] = []
 
-    for row in rng.sample(en_rows, n_en_test) if n_en_test else []:
+    for row in rng.sample(en_reservoir, n_en_test) if n_en_test else []:
         samples = generate_en_sample(
             word=row["word"],
             left_ctx=row.get("left_ctx", ""),
@@ -158,6 +292,7 @@ def run_qa_audit_on_records(
             high_freq_en_words=high_freq_en,
             en_prefix_set=en_prefix_set,
             is_guard=bool(row.get("is_guard", False)),
+            leak_guard=leak_guard,
         )
         for sp in samples:
             en_cat_counts[sp.category] += 1
@@ -166,15 +301,18 @@ def run_qa_audit_on_records(
             if sp.src != sp.tgt and not sp.left_ctx and sp.src in high_freq_en:
                 if not ("'" in sp.tgt and sp.tgt.replace("'", "") == sp.src):
                     ctx_free_en_collision += 1
+            if audit_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt):
+                gen_en_eval_overlap += 1
             if len(sample_noisy_en) < 60 and sp.src != sp.tgt:
                 sample_noisy_en.append({"ctx": sp.left_ctx, "src": sp.src, "tgt": sp.tgt, "cat": sp.category})
 
-    for row in rng.sample(ro_rows, n_ro_test) if n_ro_test else []:
+    for row in rng.sample(ro_reservoir, n_ro_test) if n_ro_test else []:
         samples = generate_ro_sample(
             kana=row["kana"],
             rng=rng,
             high_freq_kana_words=high_freq_kana,
             is_guard=bool(row.get("is_guard", False)),
+            leak_guard=leak_guard,
         )
         for sp in samples:
             ro_cat_counts[sp.category] += 1
@@ -182,10 +320,18 @@ def run_qa_audit_on_records(
                 roundtrip_fail += 1
             if sp.src != sp.tgt and romaji_to_kana(sp.src) == romaji_to_kana(sp.tgt):
                 equiv_ro_collision += 1
+            if audit_guard.is_ro_sample_leaked(sp.src, sp.tgt):
+                gen_ro_eval_overlap += 1
             if len(sample_noisy_ro) < 60 and sp.src != sp.tgt:
                 sample_noisy_ro.append({"kana": row["kana"], "src": sp.src, "tgt": sp.tgt, "cat": sp.category})
 
-    gate4_pass = (roundtrip_fail == 0 and equiv_ro_collision == 0 and ctx_free_en_collision == 0)
+    gate4_pass = (
+        n_en_test > 0
+        and n_ro_test > 0
+        and roundtrip_fail == 0
+        and equiv_ro_collision == 0
+        and ctx_free_en_collision == 0
+    )
     report["gates"]["gate4_noise_roundtrip"] = {
         "passed": gate4_pass,
         "tested_en": n_en_test,
@@ -223,57 +369,11 @@ def run_qa_audit_on_records(
         "failed": parity_fail,
     }
 
-    # --- Gate 6: Zero-Leak & Zero-Duplicate Check (including empty left_ctx!) ---
-    guard = EvalLeakGuard()
-    gold_en = build_gold_en_300()
-    gold_ro = build_gold_ro_300()
-    guard.register_en_eval_pairs((g["left_ctx"], g["tgt"]) for g in gold_en if g["left_ctx"])
-    guard.register_ro_eval_kana(romaji_to_kana(g["tgt"]) for g in gold_ro if g["category"] not in ("clean_prefix",))
-    if val_en_rows:
-        guard.register_en_eval_pairs(
-            (r.get("left_ctx", ""), r.get("word") or r["tgt"])
-            for r in val_en_rows
-        )
-    if val_ro_rows:
-        guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows if "kana" in r)
-
-    en_pair_set = {(r.get("left_ctx", ""), r["word"]) for r in en_rows}
-    ro_kana_set = {r["kana"] for r in ro_rows}
-    en_dups = len(en_rows) - len(en_pair_set)
-    ro_dups = len(ro_rows) - len(ro_kana_set)
-    val_en_dups = (
-        len(val_en_rows) - len({(r.get("left_ctx", ""), r.get("word") or r["tgt"]) for r in val_en_rows})
-        if val_en_rows
-        else 0
-    )
-    val_ro_dups = len(val_ro_rows) - len({r["kana"] for r in val_ro_rows}) if val_ro_rows else 0
-
-    en_leaks = sum(1 for r in en_rows if guard.is_en_leaked(r.get("left_ctx", ""), r["word"]))
-    ro_leaks = sum(1 for r in ro_rows if guard.is_ro_leaked(r["kana"]))
-    gate6_pass = (
-        en_leaks == 0
-        and ro_leaks == 0
-        and en_dups == 0
-        and ro_dups == 0
-        and val_en_dups == 0
-        and val_ro_dups == 0
-    )
-    report["gates"]["gate6_zero_leak_and_dedup"] = {
-        "passed": gate6_pass,
-        "en_leaks": en_leaks,
-        "ro_leaks": ro_leaks,
-        "en_duplicates": en_dups,
-        "ro_duplicates": ro_dups,
-        "val_en_duplicates": val_en_dups,
-        "val_ro_duplicates": val_ro_dups,
-        "guard_summary": guard.summary.to_dict(),
-    }
-
-    # --- Gate 7: Quantitative Conflict & Clean-vs-Noisy Ambiguity Audit ---
-    # Expand multi-draw trajectories to expose real input conflicts and identity ambiguity.
+    # --- Gate 7: Quantitative Conflict, Ambiguity & Generated-Eval Overlap Audit ---
     en_groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
-    en_pool = en_rows[: min(10_000, len(en_rows))]
+    en_pool = en_reservoir[: min(trajectory_pool_cap, len(en_reservoir))]
     en_draws = max(1, min(8, 60_000 // max(1, len(en_pool))))
+    en_gen_checked = 0
     for _ in range(en_draws):
         for r in en_pool:
             for sp in generate_en_sample(
@@ -283,8 +383,12 @@ def run_qa_audit_on_records(
                 high_freq_en_words=clean_en_vocab,
                 en_prefix_set=en_prefix_set,
                 is_guard=bool(r.get("is_guard", False)),
+                leak_guard=leak_guard,
             ):
+                en_gen_checked += 1
                 en_groups[(sp.left_ctx, sp.src)][sp.tgt] += 1
+                if audit_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt):
+                    gen_en_eval_overlap += 1
 
     en_total_grp = len(en_groups)
     en_conflict_grp = sum(1 for cnt in en_groups.values() if len(cnt) > 1)
@@ -297,8 +401,9 @@ def run_qa_audit_on_records(
     en_ambig_rate = en_ambig_grp / max(1, en_total_grp)
 
     ro_groups: dict[str, Counter[str]] = defaultdict(Counter)
-    ro_pool = ro_rows[: min(10_000, len(ro_rows))]
+    ro_pool = ro_reservoir[: min(trajectory_pool_cap, len(ro_reservoir))]
     ro_draws = max(1, min(8, 60_000 // max(1, len(ro_pool))))
+    ro_gen_checked = 0
     for _ in range(ro_draws):
         for r in ro_pool:
             for sp in generate_ro_sample(
@@ -306,15 +411,18 @@ def run_qa_audit_on_records(
                 rng=rng,
                 high_freq_kana_words=high_freq_kana,
                 is_guard=bool(r.get("is_guard", False)),
+                leak_guard=leak_guard,
             ):
+                ro_gen_checked += 1
                 ro_groups[sp.src][sp.tgt] += 1
+                if audit_guard.is_ro_sample_leaked(sp.src, sp.tgt):
+                    gen_ro_eval_overlap += 1
 
     ro_total_grp = len(ro_groups)
     ro_ambig_grp = sum(
         1 for src, cnt in ro_groups.items()
         if len(cnt) > 1 and src in cnt and any(t != src for t in cnt)
     )
-    # Count true semantic kana conflicts (distinct target kana, excluding Hepburn/Kunrei spelling equivalents)
     ro_true_conflict_grp = sum(
         1 for cnt in ro_groups.values()
         if len({romaji_to_kana(t) for t in cnt}) > 1
@@ -322,9 +430,39 @@ def run_qa_audit_on_records(
     ro_ambig_rate = ro_ambig_grp / max(1, ro_total_grp)
     ro_true_conflict_rate = ro_true_conflict_grp / max(1, ro_total_grp)
 
+    # --- Gate 6: Zero-Leak, Global Zero-Duplicate & Generated-Eval Zero-Overlap ---
+    gate6_pass = (
+        en_leaks == 0
+        and ro_leaks == 0
+        and en_dups == 0
+        and ro_dups == 0
+        and val_en_dups == 0
+        and val_ro_dups == 0
+        and gen_en_eval_overlap == 0
+        and gen_ro_eval_overlap == 0
+    )
+    report["gates"]["gate6_zero_leak_and_dedup"] = {
+        "passed": gate6_pass,
+        "gold_en_registered": len(gold_en),
+        "gold_ro_registered": len(gold_ro),
+        "en_leaks": en_leaks,
+        "ro_leaks": ro_leaks,
+        "en_duplicates": en_dups,
+        "ro_duplicates": ro_dups,
+        "val_en_duplicates": val_en_dups,
+        "val_ro_duplicates": val_ro_dups,
+        "generated_en_checked": en_gen_checked + n_en_test,
+        "generated_en_eval_overlap": gen_en_eval_overlap,
+        "generated_ro_checked": ro_gen_checked + n_ro_test,
+        "generated_ro_eval_overlap": gen_ro_eval_overlap,
+        "guard_summary": leak_guard.summary.to_dict(),
+    }
+
     short_en_count = sum(1 for w in clean_en_vocab if len(w) <= 2)
     gate7_pass = (
-        short_en_count <= 55
+        en_total_grp > 0
+        and ro_total_grp > 0
+        and short_en_count <= 55
         and en_ambig_rate <= 0.0002
         and en_conflict_rate <= 0.0020
         and en_max_tgts <= 5
@@ -347,13 +485,50 @@ def run_qa_audit_on_records(
         "ro_ambig_rate": round(ro_ambig_rate, 6),
     }
 
+    report["real_human_eval_notice"] = (
+        "Synthetic 8-Gate QA PASS verifies corpus hygiene & zero eval leak, NOT real-world smartphone IME accuracy. "
+        "Before shipping any trained checkpoint, evaluate on real human typo benchmarks "
+        "(GitHub Typo / Aalto 37k / JFLEG / JWTD v2 test + official AJIMEE v1/v2 & Anthy + real Sumire mobile QWERTY keylog)."
+    )
+
     # --- Gate 1: Inspection Samples ---
     report["inspection_samples"] = {
-        "en_clean": rng.sample(en_rows, min(40, len(en_rows))) if en_rows else [],
-        "ro_clean": rng.sample(ro_rows, min(40, len(ro_rows))) if ro_rows else [],
+        "en_clean": rng.sample(en_reservoir, min(40, len(en_reservoir))) if en_reservoir else [],
+        "ro_clean": rng.sample(ro_reservoir, min(40, len(ro_reservoir))) if ro_reservoir else [],
         "en_noisy": sample_noisy_en[:40],
         "ro_noisy": sample_noisy_ro[:40],
     }
 
     report["all_passed"] = all(g["passed"] for g in report["gates"].values())
     return report
+
+
+def run_qa_audit_on_records(
+    en_rows: list[dict[str, Any]],
+    ro_rows: list[dict[str, Any]],
+    val_en_rows: list[dict[str, Any]] | None = None,
+    val_ro_rows: list[dict[str, Any]] | None = None,
+    expected_en_min: int = 1,
+    expected_ro_min: int = 1,
+    expected_val_en_min: int = 0,
+    expected_val_ro_min: int = 0,
+    noise_sample_n: int = 20_000,
+    seed: int = 42,
+    external_en_files: Iterable[str | Path] = (),
+    external_ro_files: Iterable[str | Path] = (),
+) -> dict[str, Any]:
+    """Run all 8 automated QA gates on in-memory records."""
+    return run_qa_audit_on_iterables(
+        en_rows_iter=en_rows,
+        ro_rows_iter=ro_rows,
+        val_en_rows=val_en_rows,
+        val_ro_rows=val_ro_rows,
+        expected_en_min=expected_en_min,
+        expected_ro_min=expected_ro_min,
+        expected_val_en_min=expected_val_en_min,
+        expected_val_ro_min=expected_val_ro_min,
+        noise_sample_n=noise_sample_n,
+        seed=seed,
+        external_en_files=external_en_files,
+        external_ro_files=external_ro_files,
+    )
