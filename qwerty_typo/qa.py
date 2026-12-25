@@ -227,7 +227,11 @@ def run_qa_audit_on_records(
     guard.register_en_eval_pairs((g["left_ctx"], g["tgt"]) for g in gold_en if g["left_ctx"])
     guard.register_ro_eval_kana(romaji_to_kana(g["tgt"]) for g in gold_ro if g["category"] not in ("clean_prefix",))
     if val_en_rows:
-        guard.register_en_eval_pairs((r.get("left_ctx", ""), r["tgt"]) for r in val_en_rows if r.get("left_ctx"))
+        guard.register_en_eval_pairs(
+            (r.get("left_ctx", ""), r.get("word") or r["tgt"])
+            for r in val_en_rows
+            if r.get("left_ctx")
+        )
     if val_ro_rows:
         guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows if "kana" in r)
 
