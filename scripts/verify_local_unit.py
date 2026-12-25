@@ -126,6 +126,8 @@ def main() -> None:
             assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
             if sp.src != sp.tgt and not sp.left_ctx and sp.src in high_freq_en:
                 assert "'" in sp.tgt and sp.tgt.replace("'", "") == sp.src
+            if sp.src != sp.tgt and not ("'" in sp.tgt and sp.tgt.replace("'", "") == sp.src):
+                assert not (len(sp.src) < len(sp.tgt) and sp.tgt.startswith(sp.src)), f"Trailing EN omit: {sp}"
 
     for i in range(10_000):
         k = test_kanas[i % len(test_kanas)]
@@ -134,7 +136,11 @@ def main() -> None:
         for sp in res:
             assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
             if sp.src != sp.tgt:
-                assert romaji_to_kana(sp.src) != romaji_to_kana(sp.tgt)
+                rk = romaji_to_kana(sp.src)
+                assert rk != romaji_to_kana(sp.tgt)
+                assert not (sp.src.startswith(sp.tgt) and sp.src[-1] not in "aiueo"), f"Trailing RO cons ins: {sp}"
+                if len(sp.src) < len(sp.tgt) and len(rk) <= 2:
+                    assert not all(("\u3041" <= ch <= "\u3096") or ch == "ー" for ch in rk), f"Short RO omit: {sp}"
     print("[6] Dynamic noise stress test (20,000 samples, 0 collisions, 100% round-trip): PASSED")
 
     # Leak guard check (including empty left_ctx exact match!)

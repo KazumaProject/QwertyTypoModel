@@ -2,7 +2,7 @@
 """Stream-audit an already-built HF Dataset Repo without filling local SSD.
 
 Downloads only QA report + lightweight random sample from HF parquet shards into /tmp,
-verifies all 6 QA gates, prints human-inspection tables, and deletes /tmp on exit.
+verifies all 7 QA gates, prints human-inspection tables, and deletes /tmp on exit.
 """
 
 from __future__ import annotations

@@ -348,8 +348,9 @@ def generate_en_sample(
                     return [NoisySample(swapped, word, tags, "swap", eff_ctx, "en")]
         return [NoisySample(word, word, [KEEP_TAG] * (len(word) + 1), "clean", eff_ctx, "en")]
 
-    # Noisy categories (remaining 69%) for len(word) >= 3
-    allow_trailing_omit = len(word) >= 6 and word[:-1] not in en_prefix_set
+    # Noisy categories (remaining 69%) for len(word) >= 3.
+    # Strictly disable trailing-char omission (`allow_trailing=False`) because `word[:-1]` is a
+    # valid mid-typing Clean Prefix (`movemen`, `underneat`, `celebrate`, `pound`)!
     for _ in range(max_retries):
         nr = rng.random()
         if nr < 0.33:
@@ -359,7 +360,7 @@ def generate_en_sample(
             noisy = _inject_single_transposition(word, rng)
             cat_hint = "swap"
         elif nr < 0.70:
-            noisy = _inject_single_omission(word, rng, is_romaji=False, allow_trailing=allow_trailing_omit)
+            noisy = _inject_single_omission(word, rng, is_romaji=False, allow_trailing=False)
             cat_hint = "omit"
         elif nr < 0.82:
             noisy = _inject_single_insertion(word, rng)
@@ -379,10 +380,11 @@ def generate_en_sample(
 
         if not noisy or noisy == word or len(noisy) < 3:
             continue
-        # Rule B (Strict Real-word collision guard):
-        # Reject noisy strings colliding with ANY valid English word in `high_freq_en_words` when
-        # left_ctx is empty or single-word, EXCEPT unambiguous non-word contraction drops (`dont -> don't`).
-        # Crucially blocks `('', 'its') -> it's`, `('', 'were') -> we're`, `('', 'had') -> has`, etc.
+        # Rule B (Strict Real-word & Short-Prefix collision guard):
+        # 1) Reject noisy strings colliding with ANY valid English word in `high_freq_en_words` when
+        #    left_ctx is empty or single-word, EXCEPT unambiguous non-word contraction drops (`dont -> don't`).
+        # 2) Reject short (<=6 char) noisy strings colliding with common Clean Prefixes (`cra`, `swe`, `fas`, `appr`, `comple`)
+        #    in weak/empty context (except high-freq typos `teh`/`helo`), and NEVER allow trailing-substring omissions.
         is_unambiguous_contraction = (
             "'" in word
             and word.replace("'", "") == noisy
@@ -391,9 +393,11 @@ def generate_en_sample(
         weak_ctx = (not eff_ctx) or ("_" not in eff_ctx)
         if weak_ctx and noisy in high_freq_en_words and not is_unambiguous_contraction:
             continue
-        # Guard against creating a noisy string that equals a common mid-typing prefix of many words
-        if len(noisy) < len(word) and word.startswith(noisy) and noisy in en_prefix_set:
-            continue
+        if not is_unambiguous_contraction:
+            if len(noisy) < len(word) and word.startswith(noisy):
+                continue
+            if weak_ctx and len(noisy) <= 6 and noisy in en_prefix_set and noisy not in ("teh", "helo"):
+                continue
 
         passes = decompose_to_passes(noisy, word, max_passes=2)
         if not passes:
@@ -492,6 +496,18 @@ def generate_ro_sample(
             continue
         # Never train trailing `...n -> ...nn` (conflicts with unfinished `n` prefix!)
         if clean_ro.endswith("nn") and noisy == clean_ro[:-1]:
+            continue
+        # Never train trailing consonant insertion (`petto -> pettok`, `...kara -> ...karas`),
+        # which is indistinguishable from mid-typing the next mora's consonant (Clean Prefix)!
+        if noisy.startswith(clean_ro) and noisy[-1] not in _VOWELS:
+            continue
+        # Never train omissions that collapse a short word into a 1-2 kana pure-hiragana word
+        # (`tsukau -> tsuku`, `omou -> oou`, `ooku -> oou`), which is ambiguous with valid Japanese words.
+        if (
+            len(noisy) < len(clean_ro)
+            and len(noisy_kana) <= 2
+            and all(("\u3041" <= ch <= "\u3096") or ch == "ー" for ch in noisy_kana)
+        ):
             continue
 
         passes = decompose_to_passes(noisy, clean_ro, max_passes=2)

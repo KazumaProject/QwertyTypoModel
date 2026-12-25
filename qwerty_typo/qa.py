@@ -1,13 +1,14 @@
-"""Automated 6-Gate Data Quality Assurance (QA) suite for Sumire QWERTY corpus.
+"""Automated 7-Gate Data Quality Assurance (QA) suite for Sumire QWERTY corpus.
 
 Checks:
-  Gate 1: Human-inspection sample export (200 EN, 200 RO, 200 noisy pairs, 100 EN-context)
+  Gate 1: Human-inspection sample export (EN clean, RO clean, EN noisy, RO noisy)
   Gate 2: Character-set & Lexicon integrity (0 disallowed chars, 0 OOV EN, 0 deny-list misspellings)
-  Gate 3: Vocabulary coverage & Zipf balance (Top-100 share < 12%, strong Rank 1..30k coverage)
+  Gate 3: Vocabulary coverage & Zipf balance (Top-100 share <= 15%, strong Rank 1..30k coverage)
   Gate 4: Dynamic noise & Edit-Tag Round-Trip (100.000% round-trip, 0.000% equiv-romaji collision,
           0.000% context-free high-freq real-word collision)
   Gate 5: Python <-> Kotlin Golden parity check (50 normalization / romaji / tag cases)
-  Gate 6: Zero-leak check against Gold 600 + Fixed Val + external eval lists (0.000% overlap)
+  Gate 6: Zero-leak & Zero-duplicate check against Gold 600 + Fixed Val (incl. empty left_ctx!)
+  Gate 7: Quantitative conflict & Clean-vs-Noisy ambiguity audit on multi-draw EN/RO trajectories
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ def run_qa_audit_on_records(
     noise_sample_n: int = 20_000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run all 6 automated QA gates on in-memory sample/shard records and return structured report."""
+    """Run all 7 automated QA gates on in-memory sample/shard records and return structured report."""
     rng = random.Random(seed)
     clean_en_vocab, _, _ = load_en_clean_lexicon()
 
@@ -89,6 +90,8 @@ def run_qa_audit_on_records(
             if romaji_to_kana(ro) != k:
                 ro_roundtrip_fail += 1
             for pat in archaic_patterns:
+                if pat == "こんにち" and "こんにちは" in k:
+                    continue
                 if pat in k:
                     ro_archaic_hits[pat] += 1
         ro_len_buckets[int(row.get("len_bucket", -1))] += 1
@@ -322,11 +325,11 @@ def run_qa_audit_on_records(
     short_en_count = sum(1 for w in clean_en_vocab if len(w) <= 2)
     gate7_pass = (
         short_en_count <= 55
-        and en_ambig_rate <= 0.0008
-        and en_conflict_rate <= 0.0035
-        and en_max_tgts <= 6
-        and ro_ambig_rate <= 0.0005
-        and ro_true_conflict_rate <= 0.0010
+        and en_ambig_rate <= 0.0002
+        and en_conflict_rate <= 0.0020
+        and en_max_tgts <= 5
+        and ro_ambig_rate <= 0.0002
+        and ro_true_conflict_rate <= 0.0005
     )
     report["gates"]["gate7_conflict_ambiguity"] = {
         "passed": gate7_pass,

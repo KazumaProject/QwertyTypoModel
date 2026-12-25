@@ -47,7 +47,7 @@ def build_notebook() -> dict:
                 "# Sumire QWERTY English & Romaji Corpus Builder (HF-Native, Zero Local SSD)",
                 "",
                 "- **Strict Permissive Licenses ONLY**: SCOWL-70 (US/GB/CA, no AU — HPND), FineWeb / FineWeb-2 `jpn_Jpan` (ODC-By 1.0), OpenAssistant `oasst2` / `llm-jp/oasst2-33k-ja` (Apache-2.0), SudachiDict core (Apache-2.0), Curated Guard (CC0-1.0).",
-                "- **Workflow**: Run `MODE = 'pilot'` (1% = 300k EN + 150k RO) first -> inspect QA gates & human samples -> switch to `MODE = 'full'` (30M EN + 15M RO) only after all 6 QA gates pass.",
+                "- **Workflow**: Run `MODE = 'pilot'` (1% = 300k EN + 150k RO) first -> inspect all 7 QA gates & human samples -> switch to `MODE = 'full'` (30M EN + 15M RO) only after all 7 QA gates pass.",
                 "- **Recommended Runtime**: Colab **CPU High-RAM** (~0.3 CU/h, 8-12 vCPU). GPU is NOT needed for corpus building.",
                 "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` to prevent CU waste.",
             ]
@@ -63,6 +63,7 @@ GITHUB_BRANCH = "main"
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
 MODE = "pilot"          # "pilot" (1% QA first) or "full" (45M production)
 PATH_PREFIX = ""        # empty -> auto ("pilot" or "v1")
+OVERWRITE = False       # set True to rebuild existing shards cleanly after pipeline updates
 WORKERS = max(2, min(8, (os.cpu_count() or 4) - 1))
 BATCH_COMMIT_SIZE = 8
 AUTO_UNASSIGN = True    # ALWAYS release Colab runtime on completion or error
@@ -93,12 +94,12 @@ if not gh_token:
 if gh_token:
     os.environ["GITHUB_TOKEN"] = gh_token
 
-print(f"[CFG] MODE={MODE} HF_DATASET_REPO={HF_DATASET_REPO} WORKERS={WORKERS} CPUs={os.cpu_count()}")
+print(f"[CFG] MODE={MODE} OVERWRITE={OVERWRITE} HF_DATASET_REPO={HF_DATASET_REPO} WORKERS={WORKERS} CPUs={os.cpu_count()}")
 print(f"[CFG] Python={sys.version.split()[0]} AUTO_UNASSIGN={AUTO_UNASSIGN}")
 """
         ),
         _code(
-            """# Cell 2: Clone Repo, Install Missing Deps Safely, Run Build + 6-Gate QA, Auto-Unassign
+            """# Cell 2: Clone Repo, Install Missing Deps Safely, Run Build + 7-Gate QA, Auto-Unassign
 import importlib.util
 import os
 import shutil
@@ -169,7 +170,7 @@ try:
     # 5. Run unit & 20k noise self-test first
     run_streamed([sys.executable, "scripts/verify_local_unit.py"], cwd=str(work_dir))
 
-    # 6. Run HF-native streaming build & automated 6-gate QA
+    # 6. Run HF-native streaming build & automated 7-gate QA
     build_cmd = [
         sys.executable,
         "scripts/build_hf_corpus.py",
@@ -180,6 +181,8 @@ try:
     ]
     if PATH_PREFIX:
         build_cmd.extend(["--path-prefix", PATH_PREFIX])
+    if OVERWRITE:
+        build_cmd.append("--overwrite")
     run_streamed(build_cmd, cwd=str(work_dir))
 
     # 7. Stream-audit back from HF to verify remote shards & print human-review samples
@@ -190,7 +193,7 @@ try:
             "scripts/audit_hf_corpus.py",
             "--hf-repo", HF_DATASET_REPO,
             "--path-prefix", eff_prefix,
-            "--max-shards", "2",
+            "--max-shards", "4",
             "--print-samples", "25",
         ],
         cwd=str(work_dir),

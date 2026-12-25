@@ -403,8 +403,11 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                     break
 
                 # Attach prefix (`接頭辞`: ご/お/非/未) to the FOLLOWING bunsetsu, never leave dangling at end!
+                # Also merge 1-char suffix-like nouns (`機`, `者`, `用`, `法`, `時`, `化`) into preceding noun
+                # so compound nouns (`精算機`, `釣銭機`, `利用者`) are never severed into broken slices (`きのどうにゅうが`).
                 is_head = (pos0 in BUNSETSU_HEAD_POS) and (pos1 not in NON_HEAD_POS2)
-                if is_head and cur_yomi and cur_tail_pos != "接頭辞":
+                is_compound_tail_noun = cur_tail_pos == "名詞" and pos0 == "名詞" and len(surf) == 1
+                if is_head and cur_yomi and cur_tail_pos != "接頭辞" and not is_compound_tail_noun:
                     bunsetsu_list.append(("".join(cur_yomi), cur_head_pos, cur_head_surf, cur_tail_pos))
                     cur_yomi = [yomi]
                     cur_head_pos = pos0
