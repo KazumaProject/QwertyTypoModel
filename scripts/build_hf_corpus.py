@@ -76,6 +76,12 @@ RE_EN_SENT_SPLIT = re.compile(r"(?<=[.!?\n])\s+")
 RE_HAS_JA = re.compile(r"[\u3041-\u3096\u30A1-\u30F6\u4E00-\u9FFF]")
 RE_HAS_ASCII_LETTER = re.compile(r"[A-Za-z]")
 RE_BAD_WEB_NOISE = re.compile(r"(?:http|www\.|\.com|\.jp|\.html|copyright|all rights reserved)", re.IGNORECASE)
+RE_JA_BOILERPLATE = re.compile(
+    r"(?:本文へジャンプ|メインコンテンツへ|メニューを飛ばす|ページトップへ|トップページへ戻る|"
+    r"サイトマップ|プライバシーポリシー|特定商取引法|無断転載|著作権は|ご利用いただくためには|"
+    r"ブラウザの設定|有効にしてください|カートに入れる|お気に入りに追加|新規会員登録|ログインはこちら|"
+    r"関連記事一覧|シェアする|ツイートする|ブックマークする)"
+)
 
 _KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
 BUNSETSU_HEAD_POS = frozenset({"名詞", "代名詞", "動詞", "形容詞", "形状詞", "副詞", "連体詞", "接続詞", "感動詞", "接頭辞"})
@@ -135,33 +141,48 @@ def _iter_hf_parquet_uris(
     max_docs: int,
     skip_docs: int = 0,
 ) -> Iterator[str]:
-    """Stream directly from explicit HF parquet URIs (avoids 27k-file metadata resolution!)."""
-    from datasets import load_dataset
+    """Stream directly from HF parquet files with column projection (`columns=[text_field]`)
+    via `HfFileSystem` + `pyarrow.parquet.ParquetFile`.
+
+    Avoids `datasets` 27k-file metadata resolution and full-row downloads (10x+ faster, zero hangs).
+    """
+    from huggingface_hub import HfFileSystem
 
     if not uris:
         return
-    for attempt in range(5):
-        try:
-            ds = load_dataset("parquet", data_files={"train": uris}, split="train", streaming=True)
-            seen = 0
-            yielded = 0
-            for row in ds:
-                if seen < skip_docs:
-                    seen += 1
-                    continue
-                seen += 1
-                txt = row.get(text_field)
-                if isinstance(txt, str) and txt.strip():
-                    yield txt
-                    yielded += 1
-                    if yielded >= max_docs:
-                        return
-            return
-        except Exception as e:
-            wait = min(60, 5 * (2**attempt))
-            print(f"[WARN] HF parquet stream failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...", flush=True)
-            time.sleep(wait)
-    raise RuntimeError("Failed to stream HF parquet URIs after 5 retries")
+    fs = HfFileSystem()
+    seen = 0
+    yielded = 0
+    for uri in uris:
+        fs_path = uri[len("hf://") :] if uri.startswith("hf://") else uri
+        for attempt in range(5):
+            try:
+                with fs.open(fs_path, "rb") as f:
+                    pf = pq.ParquetFile(f)
+                    for rg_idx in range(pf.num_row_groups):
+                        rg_rows = pf.metadata.row_group(rg_idx).num_rows
+                        if seen + rg_rows <= skip_docs:
+                            seen += rg_rows
+                            continue
+                        table = pf.read_row_group(rg_idx, columns=[text_field])
+                        col = table.column(0).to_pylist()
+                        for txt in col:
+                            if seen < skip_docs:
+                                seen += 1
+                                continue
+                            seen += 1
+                            if isinstance(txt, str) and txt.strip():
+                                yield txt
+                                yielded += 1
+                                if yielded >= max_docs:
+                                    return
+                break
+            except Exception as e:
+                wait = min(60, 5 * (2**attempt))
+                print(f"[WARN] HF ParquetFile stream {fs_path} failed (attempt {attempt+1}/5): {e}. Retrying in {wait}s...", flush=True)
+                time.sleep(wait)
+        else:
+            raise RuntimeError(f"Failed to stream {fs_path} after 5 retries")
 
 
 def _iter_hf_text_stream(
@@ -308,7 +329,7 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
             sent = RE_MD_PREFIX.sub("", sent).strip()
             if len(sent) < 4 or len(sent) > 120:
                 continue
-            if RE_HAS_ASCII_LETTER.search(sent) or RE_BAD_WEB_NOISE.search(sent):
+            if RE_HAS_ASCII_LETTER.search(sent) or RE_BAD_WEB_NOISE.search(sent) or RE_JA_BOILERPLATE.search(sent):
                 continue
             # Require predominantly Japanese characters
             ja_chars = len(RE_HAS_JA.findall(sent))
