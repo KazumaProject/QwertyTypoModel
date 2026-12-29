@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Generate the verified Colab GPU training & evaluation notebook
-`notebooks/train_sumire_qwerty_model_colab.ipynb`.
+"""Generate verified Colab GPU training & evaluation notebooks for Sumire QWERTY:
+  1. `notebooks/train_sumire_qwerty_en_colab.ipynb`   (English-only, ~2.28 MB INT8 KTV4)
+  2. `notebooks/train_sumire_qwerty_ro_colab.ipynb`   (Romaji-only, ~2.30 MB INT8 KTV4)
+  3. `notebooks/train_sumire_qwerty_model_colab.ipynb` (Switchable TASK="en"|"ro"|"unified")
 
 Enforces all Sumire Colab notebook quality standards:
   - Fail-fast CUDA GPU + VRAM check (no silent CPU crawl!)
   - Fail-fast HF_TOKEN (`userdata.get` with SecretNotFoundError handling) & whoami check
   - Secret-safe GitHub clone via temporary 0700 GIT_ASKPASS helper + log redaction
   - Safe pip install without `--upgrade` breaking Colab preinstalled torch/pyarrow/huggingface-hub
+  - Immediate `assert rf.is_file()` checks for required repo files and optional Drive benchmark paths
   - Google Drive checkpoint backup & cross-session resume (`RUN_ID` + `RESUME=True`)
   - Real-time streaming `subprocess.Popen(..., stdout=PIPE, stderr=STDOUT)` with secret redaction
-  - Val-only threshold calibration (`tau_en`, `tau_ro`), zero-shot Gold 600 + JFLEG real typo eval,
-    `KTV4` INT8 binary export + NumPy-vs-PyTorch parity verification, and atomic HF Model Repo upload
+  - Val-only threshold calibration (`tau_en` / `tau_ro`), zero-shot held-out benchmarks
+    (EN: Gold EN 300 + JFLEG + sealed real phone EN; RO: Gold RO 300 + optional AJIMEE v1/v2 & Anthy),
+    `KTV4` INT8 binary export + NumPy-vs-PyTorch parity verification, atomic HF Model Repo upload
   - Guaranteed `try / finally: google.colab.runtime.unassign()` so zero CU is wasted
   - Full `ast.parse()` validation across every code cell
 """
@@ -19,10 +23,92 @@ from __future__ import annotations
 
 import ast
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OUT_NB = REPO_ROOT / "notebooks" / "train_sumire_qwerty_model_colab.ipynb"
+NB_DIR = REPO_ROOT / "notebooks"
+
+
+@dataclass(frozen=True)
+class NotebookSpec:
+    filename: str
+    title: str
+    summary_lines: tuple[str, ...]
+    task: str
+    preset: str
+    hf_model_repo: str
+    run_id: str
+    epochs: int
+    batch_size: int
+    lr: str
+    drive_subdir: str
+    include_ja_bench_cfg: bool
+
+
+SPECS: tuple[NotebookSpec, ...] = (
+    NotebookSpec(
+        filename="train_sumire_qwerty_en_colab.ipynb",
+        title="# Sumire QWERTY English-Only Typo Model Trainer (`KTV4` INT8, ~2.28 MB)",
+        summary_lines=(
+            "- **Architecture**: English-only 5-layer Pre-LN Transformer Encoder (`en_v4_2mb`: `d=192, H=6, d_ff=768, max_len=56, bos_id=3`, ~2.26M params, **~2.28 MB `KTV4` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` SDOT NEON kernel).",
+            "- **Input Format**: `[<BOS_EN>, *left_ctx(<=16), <SEP>, *active_word(<=32)]`.",
+            "- **Data**: Loads verified `en_train/` + `eval/` shards only (`MANIFEST.json` SHA-256 checked) from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & `tau_en` sweep run **strictly on internal `val_en` ONLY**. Evaluates zero-shot on **Gold EN 300**, **Clean/Prefix Safety**, **JFLEG Real Human English Typos**, and **sealed real smartphone EN keystrokes (`KazumaNaka/sumire-qwerty-typo-clean-v2`)**.",
+            "- **Cross-Session Resume**: Saves `last_checkpoint.pt` / `best_model.pt` / `model_qwerty_en_v4_int8.bin` atomically to Google Drive (`MyDrive/sumire-qwerty-typo-runs/en/<RUN_ID>`) after every epoch and publishes verified artifacts to HF Private Model Repo.",
+            "- **Recommended Runtime**: Colab **L4 GPU** (Pilot ~6-10 min) or **A100 GPU** (Pilot ~3-5 min). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
+        ),
+        task="en",
+        preset="en_v4_2mb",
+        hf_model_repo="KazumaNaka/sumire-qwerty-en-typo-v1",
+        run_id="en_pilot_v1",
+        epochs=12,
+        batch_size=512,
+        lr="1e-3",
+        drive_subdir="en",
+        include_ja_bench_cfg=False,
+    ),
+    NotebookSpec(
+        filename="train_sumire_qwerty_ro_colab.ipynb",
+        title="# Sumire QWERTY Romaji-Only Typo Model Trainer (`KTV4` INT8, ~2.30 MB)",
+        summary_lines=(
+            "- **Architecture**: Romaji-only 5-layer Pre-LN Transformer Encoder (`ro_v4_2mb`: `d=192, H=6, d_ff=768, max_len=84, bos_id=2`, ~2.26M params, **~2.30 MB `KTV4` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` SDOT NEON kernel).",
+            "- **Input Format**: `[<BOS_RO>, *raw_romaji(<=80)]` with decoder-level ban on apostrophe tags (`$REPLACE_'`, `$APPEND_'`).",
+            "- **Data**: Loads verified `ro_train/` + `eval/` shards only (`MANIFEST.json` SHA-256 checked) from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & `tau_ro` sweep run **strictly on internal `val_ro` ONLY**. Evaluates zero-shot on **Gold RO 300 (Romaji + Kana equivalence)**, **Clean/Prefix/3-style Safety**, and optional Drive-mounted official **AJIMEE v1 / AJIMEE v2 (overall, dev, test) / Anthy** benchmarks.",
+            "- **Cross-Session Resume**: Saves `last_checkpoint.pt` / `best_model.pt` / `model_qwerty_ro_v4_int8.bin` atomically to Google Drive (`MyDrive/sumire-qwerty-typo-runs/ro/<RUN_ID>`) after every epoch and publishes verified artifacts to HF Private Model Repo.",
+            "- **Recommended Runtime**: Colab **L4 GPU** (Pilot ~6-10 min) or **A100 GPU** (Pilot ~3-5 min). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
+        ),
+        task="ro",
+        preset="ro_v4_2mb",
+        hf_model_repo="KazumaNaka/sumire-qwerty-ro-typo-v1",
+        run_id="ro_pilot_v1",
+        epochs=16,
+        batch_size=512,
+        lr="1e-3",
+        drive_subdir="ro",
+        include_ja_bench_cfg=True,
+    ),
+    NotebookSpec(
+        filename="train_sumire_qwerty_model_colab.ipynb",
+        title="# Sumire QWERTY Typo Model Trainer — Switchable (`en` / `ro` / `unified`, `KTV4` INT8)",
+        summary_lines=(
+            "- **Note**: For dedicated runs, prefer [`train_sumire_qwerty_en_colab.ipynb`](./train_sumire_qwerty_en_colab.ipynb) (`~2.28 MB` English-only) or [`train_sumire_qwerty_ro_colab.ipynb`](./train_sumire_qwerty_ro_colab.ipynb) (`~2.30 MB` Romaji-only). This notebook supports switching `TASK` between `\"en\"`, `\"ro\"`, and `\"unified\"` (legacy 4.79 MB baseline).",
+            "- **Data**: Streams verified `MANIFEST.json` SHA-256 shards directly from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & threshold sweeps run **strictly on internal `val_en` / `val_ro` ONLY**. Evaluates zero-shot on Gold 300/600, Clean/Prefix safety, JFLEG, sealed real phone EN, and optional official AJIMEE/Anthy.",
+            "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` so zero CU is wasted on completion or error.",
+        ),
+        task="unified",
+        preset="auto",
+        hf_model_repo="KazumaNaka/sumire-qwerty-typo-model-v1",
+        run_id="unified_pilot_v1",
+        epochs=10,
+        batch_size=512,
+        lr="0.0",
+        drive_subdir="unified",
+        include_ja_bench_cfg=True,
+    ),
+)
 
 
 def _md(lines: list[str]) -> dict:
@@ -45,22 +131,27 @@ def _code(src: str) -> dict:
     }
 
 
-def build_notebook() -> dict:
-    cells = [
-        _md(
-            [
-                "# Sumire QWERTY English & Romaji Typo Model Trainer (`KTV4` INT8 NEON)",
-                "",
-                "- **Architecture**: Unified 6-layer Pre-LN Transformer Encoder (`d=256, H=8, d_ff=1024`, ~4.8M params, ~4.8 MB `KTV4` INT8 binary — 100% compatible with Sumire's pure-C++ ARM NEON engine `kana_typo_neon.cpp`).",
-                "- **Data**: Streams verified `MANIFEST.json` SHA-256 shards directly from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
-                "- **Zero-Leak Evaluation**: Checkpoint selection & `tau_en`/`tau_ro` sweep run **strictly on internal `val_en`/`val_ro` ONLY**. Evaluates zero-shot on **Gold EN 300**, **Gold RO 300**, **JFLEG Real Human English Typos**, and Clean/Prefix safety suites, plus exports & verifies **KTV4 INT8 numerical parity**.",
-                "- **Cross-Session Resume**: Saves `last_checkpoint.pt` / `best_model.pt` atomically to Google Drive (`MyDrive/sumire-qwerty-typo-runs/<RUN_ID>`) after every epoch and publishes final verified artifacts to HF Private Model Repo.",
-                "- **Recommended Runtime**: Colab **L4 GPU** (Pilot ~10-15 min, ~0.5-1.0 CU) or **A100 GPU** (Pilot ~5-8 min, ~1-2 CU).",
-                "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` so zero CU is wasted on completion or error.",
-            ]
-        ),
-        _code(
-            """# Cell 1: Configuration & Fail-Fast GPU / Auth / Drive Verification
+def _cell1_source(spec: NotebookSpec) -> str:
+    ja_cfg_block = ""
+    ja_assert_block = ""
+    if spec.include_ja_bench_cfg:
+        ja_cfg_block = (
+            '\n# Optional official Japanese IME eval-only paths on Drive (leave "" to skip)\n'
+            'AJIMEE_V2_DIR = ""             # e.g. "/content/drive/MyDrive/benchmarks/official_ajimee_v2"\n'
+            'ANTHY_JSONL = ""               # e.g. "/content/drive/MyDrive/benchmarks/anthy.jsonl"\n'
+        )
+        ja_assert_block = (
+            '    if AJIMEE_V2_DIR:\n'
+            '        for req_name in ("legacy_v1.json", "evaluation_items.json", "dev.json", "test.json"):\n'
+            '            rf = os.path.join(AJIMEE_V2_DIR, req_name)\n'
+            '            assert os.path.isfile(rf), f"Missing AJIMEE file: {rf}"\n'
+            '    if ANTHY_JSONL:\n'
+            '        assert os.path.isfile(ANTHY_JSONL), f"Missing Anthy JSONL: {ANTHY_JSONL}"\n'
+        )
+    else:
+        ja_cfg_block = '\nAJIMEE_V2_DIR = ""\nANTHY_JSONL = ""\n'
+
+    return f'''# Cell 1: Configuration & Fail-Fast GPU / Auth / Drive Verification
 import os
 import sys
 
@@ -68,26 +159,24 @@ import sys
 GITHUB_REPO_URL = "https://github.com/KazumaProject/QwertyTypoModel.git"
 GITHUB_BRANCH = "main"
 
+TASK = "{spec.task}"                 # "en", "ro", or "unified"
+PRESET = "{spec.preset}"             # "en_v4_2mb" (~2.28MB), "ro_v4_2mb" (~2.30MB), "auto", etc.
+
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
 CORPUS_PREFIX = "pilot"        # "pilot" (450k diagnostic) or "v1" (45M production)
 
-HF_MODEL_REPO = "KazumaNaka/sumire-qwerty-typo-model-v1"
-RUN_ID = "pilot_v1"            # Used for both HF model subfolder & Drive resume dir
+HF_MODEL_REPO = "{spec.hf_model_repo}"
+RUN_ID = "{spec.run_id}"       # Used for both HF model subfolder & Drive resume dir
 RESUME = True                  # Resume automatically from Drive backup if disconnected mid-run
 USE_DRIVE_BACKUP = True        # Mount Google Drive for cross-session checkpoint backup
 
-# Model & Training Hyperparameters (KTV4 ~4.8MB INT8)
-EPOCHS = 10                    # Pilot diagnostic: 10 epochs (6M dynamic samples); Full v1: 5 epochs
-BATCH_SIZE = 512               # Fits easily on T4/L4/A100 (~1.5 GB VRAM)
-RO_REPEAT = 2                  # 2 -> balanced 1:1 EN/RO per epoch on 300k EN + 150k RO
-LR = 8e-4
-NUM_LAYERS = 6
-D_MODEL = 256
-N_HEADS = 8
-D_FF = 1024
+# Training Hyperparameters (model dimensions come from PRESET!)
+EPOCHS = {spec.epochs}
+BATCH_SIZE = {spec.batch_size}
+LR = {spec.lr}                       # 0.0 -> task default (1e-3 for en/ro, 8e-4 for unified)
 NUM_WORKERS = max(2, min(6, (os.cpu_count() or 4) - 1))
 AUTO_UNASSIGN = True           # ALWAYS release Colab GPU runtime on completion or error
-
+{ja_cfg_block}
 # 1. Fail-fast CUDA GPU & VRAM check (do NOT crawl on CPU by mistake!)
 import torch
 if not torch.cuda.is_available():
@@ -98,9 +187,9 @@ gpu_name = torch.cuda.get_device_name(0)
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 bf16_ok = torch.cuda.is_bf16_supported()
 if vram_gb < 8.0:
-    raise RuntimeError(f"Insufficient GPU VRAM ({vram_gb:.1f} GB < 8.0 GB required).")
+    raise RuntimeError(f"Insufficient GPU VRAM ({{vram_gb:.1f}} GB < 8.0 GB required).")
 
-# 2. Fail-fast HF_TOKEN check (supports Colab Secrets or env var)
+# 2. Fail-fast HF_TOKEN check (supports Colab Secrets or env var; catches SecretNotFoundError!)
 hf_token = os.environ.get("HF_TOKEN", "").strip()
 if not hf_token:
     try:
@@ -109,7 +198,7 @@ if not hf_token:
     except Exception as exc:
         raise RuntimeError(
             "HF_TOKEN not found! Add HF_TOKEN (write permission) to Colab Secrets "
-            f"(key icon on left sidebar). Details: {exc}"
+            f"(key icon on left sidebar). Details: {{exc}}"
         ) from exc
 if not hf_token:
     raise RuntimeError("HF_TOKEN is empty! Please set a valid write-scoped Hugging Face token.")
@@ -126,23 +215,25 @@ if not gh_token:
 if gh_token:
     os.environ["GITHUB_TOKEN"] = gh_token
 
-# 4. Mount Google Drive for cross-session checkpoint backup (optional)
+# 4. Mount Google Drive for cross-session checkpoint backup (and optional eval-only benchmarks)
 DRIVE_BACKUP_DIR = ""
-if USE_DRIVE_BACKUP:
+if USE_DRIVE_BACKUP or AJIMEE_V2_DIR or ANTHY_JSONL:
     from google.colab import drive
     drive.mount("/content/drive", force_remount=False)
-    DRIVE_BACKUP_DIR = f"/content/drive/MyDrive/sumire-qwerty-typo-runs/{RUN_ID}"
+if USE_DRIVE_BACKUP:
+    DRIVE_BACKUP_DIR = f"/content/drive/MyDrive/sumire-qwerty-typo-runs/{{TASK}}/{{RUN_ID}}"
     os.makedirs(DRIVE_BACKUP_DIR, exist_ok=True)
-    assert os.path.isdir(DRIVE_BACKUP_DIR), f"Drive backup dir unavailable: {DRIVE_BACKUP_DIR}"
+    assert os.path.isdir(DRIVE_BACKUP_DIR), f"Drive backup dir unavailable: {{DRIVE_BACKUP_DIR}}"
+{ja_assert_block}
+print(f"[GPU] {{gpu_name}} | VRAM={{vram_gb:.1f}} GB | BF16={{bf16_ok}} | CPUs={{os.cpu_count()}}")
+print(f"[CFG] TASK={{TASK}} PRESET={{PRESET}} CORPUS={{HF_DATASET_REPO}}/{{CORPUS_PREFIX}} -> MODEL={{HF_MODEL_REPO}}/{{RUN_ID}}")
+print(f"[CFG] EPOCHS={{EPOCHS}} BATCH={{BATCH_SIZE}} LR={{LR}} RESUME={{RESUME}} DRIVE={{DRIVE_BACKUP_DIR or 'OFF'}}")
+print(f"[CFG] Python={{sys.version.split()[0]}} Torch={{torch.__version__}} AUTO_UNASSIGN={{AUTO_UNASSIGN}}")
+'''
 
-print(f"[GPU] {gpu_name} | VRAM={vram_gb:.1f} GB | BF16={bf16_ok} | CPUs={os.cpu_count()}")
-print(f"[CFG] CORPUS={HF_DATASET_REPO}/{CORPUS_PREFIX} -> MODEL={HF_MODEL_REPO}/{RUN_ID}")
-print(f"[CFG] EPOCHS={EPOCHS} BATCH={BATCH_SIZE} RO_REPEAT={RO_REPEAT} RESUME={RESUME} DRIVE={DRIVE_BACKUP_DIR or 'OFF'}")
-print(f"[CFG] Python={sys.version.split()[0]} Torch={torch.__version__} AUTO_UNASSIGN={AUTO_UNASSIGN}")
-"""
-        ),
-        _code(
-            """# Cell 2: Secret-Safe Clone, Verify Deps, Train + Calibrate + Export KTV4 INT8 + Upload, Auto-Unassign
+
+def _cell2_source() -> str:
+    return '''# Cell 2: Secret-Safe Clone, Verify Deps, Train + Calibrate + Export KTV4 INT8 + Upload, Auto-Unassign
 import importlib.util
 import json
 import os
@@ -206,7 +297,7 @@ def clone_repo_secret_safe(repo_url: str, branch: str, dest: Path) -> None:
 
 t_start = time.time()
 work_dir = Path("/content/QwertyTypoModel")
-out_dir = Path(f"/content/out_{RUN_ID}")
+out_dir = Path(f"/content/out_{TASK}_{RUN_ID}")
 
 try:
     # 1. Install ONLY missing lightweight packages (never `--upgrade` Colab preinstalled torch/pyarrow!)
@@ -239,11 +330,12 @@ try:
     clone_repo_secret_safe(GITHUB_REPO_URL, GITHUB_BRANCH, work_dir)
     run_streamed(["git", "rev-parse", "--short", "HEAD"], cwd=str(work_dir))
 
-    # 4. Assert required repo resources & training script exist
+    # 4. Assert required repo resources & training scripts exist before GPU training
     for rel_req in (
         "resources/scowl_en_70.txt.gz",
         "resources/ja_common_words.txt.gz",
         "resources/sumire_en_manual_words.json",
+        "resources/golden_parity_cases.json",
         "scripts/train_qwerty_typo.py",
         "scripts/eval_qwerty_typo.py",
         "scripts/verify_local_unit.py",
@@ -252,14 +344,16 @@ try:
         rf = work_dir / rel_req
         assert rf.is_file(), f"Missing required repo file: {rf}"
 
-    # 5. Run unit, leak-guard, BF16-grad-flow & KTV4 INT8 parity checks first
+    # 5. Run unit, leak-guard, BF16-grad-flow, RO apostrophe ban & KTV4 INT8 parity checks first
     run_streamed([sys.executable, "scripts/verify_local_unit.py"], cwd=str(work_dir))
     run_streamed([sys.executable, "scripts/verify_train_unit.py"], cwd=str(work_dir))
 
-    # 6. Train + Val-only calibrate + Evaluate (Gold 600 + JFLEG + Clean Safety) + Export KTV4 INT8 + HF Upload
+    # 6. Train + Val-only calibrate + Held-out eval + Export KTV4 INT8 + Atomic HF Upload
     train_cmd = [
         sys.executable,
         "scripts/train_qwerty_typo.py",
+        "--task", TASK,
+        "--preset", PRESET,
         "--hf-dataset-repo", HF_DATASET_REPO,
         "--corpus-prefix", CORPUS_PREFIX,
         "--out-dir", str(out_dir),
@@ -267,12 +361,7 @@ try:
         "--hf-model-prefix", RUN_ID,
         "--epochs", str(EPOCHS),
         "--batch-size", str(BATCH_SIZE),
-        "--ro-repeat", str(RO_REPEAT),
         "--lr", str(LR),
-        "--num-layers", str(NUM_LAYERS),
-        "--d-model", str(D_MODEL),
-        "--n-heads", str(N_HEADS),
-        "--d-ff", str(D_FF),
         "--num-workers", str(NUM_WORKERS),
         "--device", "cuda",
         "--verify-grad-flow",
@@ -281,6 +370,10 @@ try:
         train_cmd.append("--resume")
     if DRIVE_BACKUP_DIR:
         train_cmd.extend(["--drive-backup-dir", DRIVE_BACKUP_DIR])
+    if AJIMEE_V2_DIR:
+        train_cmd.extend(["--ajimee-v2-dir", AJIMEE_V2_DIR])
+    if ANTHY_JSONL:
+        train_cmd.extend(["--anthy-jsonl", ANTHY_JSONL])
     run_streamed(train_cmd, cwd=str(work_dir))
 
     # 7. Print final structured summary from eval_report.json
@@ -288,9 +381,9 @@ try:
     assert rep_path.is_file(), f"Missing expected eval report: {rep_path}"
     rep = json.loads(rep_path.read_text(encoding="utf-8"))
     print("\\n=== COMPACT SUMMARY ===", flush=True)
-    for key in ("best_epoch", "tau_en", "tau_ro", "ktv4_export", "ktv4_int8_parity"):
+    for key in ("task", "preset", "ktv4_bin_filename", "best_epoch", "tau_en", "tau_ro", "ktv4_export", "ktv4_int8_parity"):
         print(f"  {key}: {rep.get(key)}", flush=True)
-    print(f"\\n[SUCCESS] Completed training & eval for RUN_ID={RUN_ID} in {(time.time() - t_start)/60:.1f} min.", flush=True)
+    print(f"\\n[SUCCESS] Completed TASK={TASK} RUN_ID={RUN_ID} in {(time.time() - t_start)/60:.1f} min.", flush=True)
 finally:
     print(f"\\n[CLEANUP] Total elapsed: {(time.time() - t_start)/60:.1f} min", flush=True)
     if AUTO_UNASSIGN:
@@ -300,8 +393,14 @@ finally:
             runtime.unassign()
         except Exception as exc:
             print(f"[CLEANUP] runtime.unassign() skipped/unavailable: {exc}", flush=True)
-"""
-        ),
+'''
+
+
+def build_notebook(spec: NotebookSpec) -> dict:
+    cells = [
+        _md([spec.title, "", *spec.summary_lines]),
+        _code(_cell1_source(spec)),
+        _code(_cell2_source()),
     ]
     return {
         "nbformat": 4,
@@ -323,14 +422,16 @@ finally:
 
 
 def main() -> None:
-    nb = build_notebook()
-    OUT_NB.parent.mkdir(parents=True, exist_ok=True)
-    OUT_NB.write_text(json.dumps(nb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    for idx, cell in enumerate(nb["cells"]):
-        if cell["cell_type"] == "code":
-            ast.parse("".join(cell["source"]))
-            print(f"[OK] Cell {idx} AST validated.")
-    print(f"[DONE] Wrote verified training notebook -> {OUT_NB} ({OUT_NB.stat().st_size:,} bytes)")
+    NB_DIR.mkdir(parents=True, exist_ok=True)
+    for spec in SPECS:
+        nb = build_notebook(spec)
+        out_path = NB_DIR / spec.filename
+        out_path.write_text(json.dumps(nb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        for idx, cell in enumerate(nb["cells"]):
+            if cell["cell_type"] == "code":
+                ast.parse("".join(cell["source"]))
+                print(f"[OK] {spec.filename} Cell {idx} AST validated.")
+        print(f"[DONE] Wrote verified notebook -> {out_path} ({out_path.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

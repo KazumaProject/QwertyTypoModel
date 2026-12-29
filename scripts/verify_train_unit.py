@@ -19,8 +19,11 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from qwerty_typo.dataset import CorpusSplitData, DynamicQwertyTrainDataset
 from qwerty_typo.evaluator import compute_typo_metrics, katakana_to_hiragana
+from qwerty_typo.leak_guard import EvalLeakGuard
 from qwerty_typo.model import (
+    MODEL_PRESETS,
     KTV4Int8NumpyRunner,
     QwertyTypoV4Model,
     decode_qwerty_from_logits,
@@ -31,12 +34,95 @@ from qwerty_typo.model import (
     verify_ktv4_int8_parity,
 )
 from qwerty_typo.vocab import (
-    CHAR_VOCAB,
+    BOS_EN_TOKEN,
+    BOS_RO_TOKEN,
+    CHAR_TO_ID,
     KEEP_TAG,
     MAX_SEQ_LEN,
+    MAX_SEQ_LEN_EN,
+    MAX_SEQ_LEN_RO,
     TAG_TO_ID,
     TAG_VOCAB,
 )
+
+
+def _check_split_preset_model(preset_name: str, device: torch.device, use_bf16: bool) -> None:
+    cfg_p = MODEL_PRESETS[preset_name]
+    task = str(cfg_p["task"])
+    d_model = int(cfg_p["d_model"])
+    n_heads = int(cfg_p["n_heads"])
+    num_layers = int(cfg_p["num_layers"])
+    d_ff = int(cfg_p["d_ff"])
+    max_len = int(cfg_p["max_len"])
+    assert d_model % 16 == 0 and d_ff % 16 == 0 and (d_model // n_heads) % 4 == 0, (
+        f"Preset {preset_name} is not ARM NEON SDOT aligned!"
+    )
+
+    model = QwertyTypoV4Model(
+        d_model=d_model,
+        n_heads=n_heads,
+        num_layers=num_layers,
+        d_ff=d_ff,
+        max_len=max_len,
+        dropout=0.0,
+        task=task,
+    ).to(device)
+    expected_bos = CHAR_TO_ID[BOS_EN_TOKEN] if task == "en" else CHAR_TO_ID[BOS_RO_TOKEN]
+    assert model.bos_id == expected_bos and model.max_len == max_len
+
+    if task == "en":
+        ids, off, clipped = safe_encode_input("en", "i_went_to", "scool", max_len=max_len)
+        samples = [("en", "i_went_to", "scool"), ("en", "", "definately"), ("en", "please_check", "form")]
+    else:
+        ids, off, clipped = safe_encode_input("ro", "", "watasihagenki", max_len=max_len)
+        samples = [("ro", "", "watasihagenki"), ("ro", "", "konnnitiha"), ("ro", "", "arigatpu")]
+
+    inp = torch.tensor([ids], dtype=torch.long, device=device)
+    mask = torch.ones_like(inp)
+    labels = torch.full_like(inp, -100)
+    labels[0, off : off + len(clipped) + 1] = TAG_TO_ID[KEEP_TAG]
+    labels[0, off + 1] = TAG_TO_ID["$APPEND_h"]
+
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=-100)
+    if use_bf16 and device.type in ("cuda", "mps"):
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+            logits = model(inp, mask)
+    else:
+        logits = model(inp, mask)
+    loss = criterion(logits.float().reshape(-1, len(TAG_VOCAB)), labels.reshape(-1))
+    loss.backward()
+    for name, param in model.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all(), f"[{preset_name}] Bad grad on {name}"
+        assert float(param.grad.detach().float().norm().item()) > 0.0, f"[{preset_name}] Zero grad on {name}"
+
+    with tempfile.TemporaryDirectory(prefix=f"qwerty_{preset_name}_") as td:
+        pt_path = Path(td) / "best_model.pt"
+        bin_path = Path(td) / "model.bin"
+        ckpt = {"model": model.state_dict(), "config": model.export_config()}
+        torch.save(ckpt, pt_path)
+        info = export_pt_to_ktv4_bin(pt_path, bin_path)
+        size_mb = float(info["ktv4_bin_mb"])
+        assert 1.5 <= size_mb <= 2.5, f"[{preset_name}] Expected 1.5-2.5 MB, got {size_mb} MB"
+        assert info["bos_id"] == expected_bos and info["max_len"] == max_len
+
+        parity = verify_ktv4_int8_parity(model, bin_path, samples)
+        assert parity["int8_top1_tag_parity"] >= 0.90, f"[{preset_name}] Low INT8 parity: {parity}"
+        print(
+            f"  [{preset_name}] params={ckpt['config']['num_params']:,} size={size_mb:.3f}MB "
+            f"bos_id={info['bos_id']} max_len={info['max_len']} parity={parity}: PASSED"
+        )
+
+        runner = KTV4Int8NumpyRunner(bin_path)
+        ref_runner = weakref.ref(runner)
+        _ = runner.infer(ids)
+        del runner
+        gc.collect()
+        assert ref_runner() is None, f"[{preset_name}] Memory leak: KTV4Int8NumpyRunner retained!"
+
+    ref_model = weakref.ref(model)
+    del model, ckpt, logits, loss, inp, mask, labels
+    gc.collect()
+    assert ref_model() is None, f"[{preset_name}] Memory leak: QwertyTypoV4Model retained!"
 
 
 def main() -> None:
@@ -55,10 +141,15 @@ def main() -> None:
         use_bf16 = False
     print(f"[1] Training unit test device={device}, use_bf16={use_bf16}")
 
-    # [2] Forward + backward + ALL trainable parameter non-zero finite gradient check under BF16
-    model = QwertyTypoV4Model(d_model=64, n_heads=4, num_layers=2, d_ff=128, dropout=0.0).to(device)
-    en_ids, en_off, _ = safe_encode_input("en", "i_went_to", "scool")
-    ro_ids, ro_off, _ = safe_encode_input("ro", "", "watasihagenki")
+    # [2] Split EN (`en_v4_2mb`) & RO (`ro_v4_2mb`) BF16 grad flow, NEON alignment, size, parity, WeakRef leak check
+    _check_split_preset_model("en_v4_2mb", device, use_bf16)
+    _check_split_preset_model("ro_v4_2mb", device, use_bf16)
+    print("[2] Split EN/RO preset BF16 grad flow, KTV4 size (1.5-2.5MB), parity & WeakRef checks: PASSED")
+
+    # [3] Unified tiny forward/backward + ALL trainable parameter non-zero finite gradient check
+    model = QwertyTypoV4Model(d_model=64, n_heads=4, num_layers=2, d_ff=128, dropout=0.0, task="unified").to(device)
+    en_ids, en_off, _ = safe_encode_input("en", "i_went_to", "scool", max_len=MAX_SEQ_LEN)
+    ro_ids, ro_off, _ = safe_encode_input("ro", "", "watasihagenki", max_len=MAX_SEQ_LEN)
     assert en_off == 1 + len("i_went_to") and ro_off == 0
     max_t = max(len(en_ids), len(ro_ids))
     inp = torch.zeros((2, max_t), dtype=torch.long, device=device)
@@ -90,52 +181,68 @@ def main() -> None:
         assert torch.isfinite(param.grad).all(), f"Non-finite grad on {name}"
         gn = float(param.grad.detach().float().norm().item())
         assert gn > 0.0, f"Zero grad on {name}"
-    print(f"[2] BF16 forward/backward & all {sum(1 for _ in model.parameters())} param grads non-zero: PASSED")
+    print(f"[3] Unified BF16 forward/backward & all {sum(1 for _ in model.parameters())} param grads non-zero: PASSED")
 
-    # [3] KTV4 INT8 binary export + exact binary layout + NumPy reference runner numerical parity
-    with tempfile.TemporaryDirectory(prefix="qwerty_ktv4_unit_") as td:
-        pt_path = Path(td) / "test.pt"
-        bin_path = Path(td) / "test_ktv4.bin"
-        ckpt = {"model": model.state_dict(), "config": model.export_config()}
-        torch.save(ckpt, pt_path)
-        info = export_pt_to_ktv4_bin(pt_path, bin_path)
-        assert bin_path.is_file() and info["ktv4_bin_bytes"] > 64
-
-        samples = [
-            ("en", "i_went_to", "scool"),
-            ("en", "", "definately"),
-            ("ro", "", "watasihagenki"),
-            ("ro", "", "konnnitiha"),
-        ]
-        parity = verify_ktv4_int8_parity(model, bin_path, samples)
-        assert parity["int8_top1_tag_parity"] >= 0.90, f"Low INT8 parity: {parity}"
-        print(f"[3] KTV4 INT8 export ({info['ktv4_bin_bytes']:,} bytes) & parity {parity}: PASSED")
-
-        # [4] WeakReference memory leak check for KTV4Int8NumpyRunner & QwertyTypoV4Model
-        runner = KTV4Int8NumpyRunner(bin_path)
-        ref_runner = weakref.ref(runner)
-        _ = runner.infer(en_ids)
-        del runner
-        gc.collect()
-        assert ref_runner() is None, "Memory leak: KTV4Int8NumpyRunner was not garbage-collected!"
-
-    # [5] 2-axis decoder & Top-K branch + long-sequence clipping guard
+    # [4] 2-axis decoder, Top-K branch, RO apostrophe ban, and max_len clipping guard
     synthetic_logits = np.full((6, len(TAG_VOCAB)), -8.0, dtype=np.float32)
     synthetic_logits[:, TAG_TO_ID[KEEP_TAG]] = 6.0
-    # Change 'scool' -> 'school' via $APPEND_h at pos 2 ('c')
     synthetic_logits[2, TAG_TO_ID[KEEP_TAG]] = -8.0
     synthetic_logits[2, TAG_TO_ID["$APPEND_h"]] = 6.0
     synthetic_logits[2, TAG_TO_ID["$APPEND_k"]] = 4.6
-    dec = decode_qwerty_from_logits("scool", synthetic_logits, tau=0.75)
+    dec = decode_qwerty_from_logits("scool", synthetic_logits, mode="en", tau=0.75)
     assert dec == "school", f"Expected 'school', got {dec!r}"
-    cands = decode_qwerty_topk_from_logits("scool", synthetic_logits, tau=0.75, max_k=3)
+    cands = decode_qwerty_topk_from_logits("scool", synthetic_logits, mode="en", tau=0.75, max_k=3)
     assert "school" in cands and "sckool" in cands, f"Expected top-k branches, got {cands}"
 
-    long_ids, _, _ = safe_encode_input("ro", "", "a" * 150)
-    assert len(long_ids) <= MAX_SEQ_LEN, f"Clipping guard failed: len={len(long_ids)}"
+    # Verify RO mode strictly blocks `$REPLACE_'` and `$APPEND_'` even when they have highest logit
+    ro_bad_logits = np.full((6, len(TAG_VOCAB)), -8.0, dtype=np.float32)
+    ro_bad_logits[:, TAG_TO_ID[KEEP_TAG]] = 6.0
+    ro_bad_logits[2, TAG_TO_ID[KEEP_TAG]] = -8.0
+    ro_bad_logits[2, TAG_TO_ID["$REPLACE_'"]] = 9.0
+    ro_bad_logits[2, TAG_TO_ID["$APPEND_'"]] = 8.5
+    ro_bad_logits[2, TAG_TO_ID["$REPLACE_t"]] = 1.0
+    ro_dec = decode_qwerty_from_logits("watas", ro_bad_logits, mode="ro", tau=0.50)
+    ro_topk = decode_qwerty_topk_from_logits("watas", ro_bad_logits, mode="ro", tau=0.50, max_k=3)
+    assert "'" not in ro_dec and all("'" not in c for c in ro_topk), (
+        f"RO apostrophe ban failed! dec={ro_dec!r} topk={ro_topk!r}"
+    )
+
+    long_en_ids, _, _ = safe_encode_input("en", "a" * 80, "b" * 80, max_len=MAX_SEQ_LEN_EN)
+    assert len(long_en_ids) <= MAX_SEQ_LEN_EN, f"EN clipping guard failed: len={len(long_en_ids)}"
+    long_ro_ids, _, _ = safe_encode_input("ro", "", "a" * 150, max_len=MAX_SEQ_LEN_RO)
+    assert len(long_ro_ids) <= MAX_SEQ_LEN_RO, f"RO clipping guard failed: len={len(long_ro_ids)}"
     preds = predict_qwerty_batch(model, [("i_like", "cats"), ("", "a" * 120)], mode="en", device=torch.device("cpu"))
     assert len(preds) == 2
-    print("[4] 2-axis decoder, Top-K branching, and MAX_SEQ_LEN clipping guard: PASSED")
+    print("[4] 2-axis decoder, Top-K branching, RO apostrophe ban, and EN/RO max_len clipping guard: PASSED")
+
+    # [5] Single-task DynamicQwertyTrainDataset & WeakReference check
+    dummy_data = CorpusSplitData(
+        en_rows=[("i_like", "coffee", False)],
+        ro_rows=[("ありがとう", False)],
+        val_en_rows=[],
+        val_ro_rows=[],
+        gold_en=[],
+        gold_ro=[],
+        clean_en_vocab=frozenset({"i", "like", "coffee"}),
+        en_prefix_set=frozenset(),
+        ambig_ctx_free_typos=frozenset(),
+        high_freq_kana=frozenset(),
+        ja_valid_words=frozenset({"ありがとう"}),
+        train_leak_guard=EvalLeakGuard(),
+        manifest={},
+    )
+    ds_en = DynamicQwertyTrainDataset(dummy_data, task="en", max_len=MAX_SEQ_LEN_EN)
+    ds_ro = DynamicQwertyTrainDataset(dummy_data, task="ro", max_len=MAX_SEQ_LEN_RO, ro_repeat=1)
+    assert len(ds_en) == 1 and len(ds_ro) == 1
+    e_ids, e_lbl = ds_en[0]
+    r_ids, r_lbl = ds_ro[0]
+    assert e_ids[0] == CHAR_TO_ID[BOS_EN_TOKEN] and len(e_ids) <= MAX_SEQ_LEN_EN and len(e_ids) == len(e_lbl)
+    assert r_ids[0] == CHAR_TO_ID[BOS_RO_TOKEN] and len(r_ids) <= MAX_SEQ_LEN_RO and len(r_ids) == len(r_lbl)
+    ref_ds_en, ref_ds_ro = weakref.ref(ds_en), weakref.ref(ds_ro)
+    del ds_en, ds_ro, dummy_data
+    gc.collect()
+    assert ref_ds_en() is None and ref_ds_ro() is None, "Memory leak: DynamicQwertyTrainDataset retained!"
+    print("[5] Single-task EN/RO DynamicQwertyTrainDataset & WeakRef check: PASSED")
 
     # [6] Evaluator metrics (Romaji + Kana equivalence + Katakana->Hiragana)
     assert katakana_to_hiragana("カイトウケッカ") == "かいとうけっか"
@@ -149,14 +256,14 @@ def main() -> None:
     )
     assert m["kana_metrics"]["kana_clean_acc"] == 1.0 and m["kana_metrics"]["kana_fpr"] == 0.0
     assert m["kana_metrics"]["kana_em"] == 1.0
-    print("[5] Evaluator Romaji/Kana-equivalence metrics: PASSED")
+    print("[6] Evaluator Romaji/Kana-equivalence metrics: PASSED")
 
-    # [7] WeakReference check on QwertyTypoV4Model
+    # [7] WeakReference check on unified QwertyTypoV4Model
     ref_model = weakref.ref(model)
-    del model, ckpt, logits, loss, inp, mask, labels
+    del model, logits, loss, inp, mask, labels
     gc.collect()
     assert ref_model() is None, "Memory leak: QwertyTypoV4Model was not garbage-collected!"
-    print("[6] WeakReference memory-leak regression checks (Model & KTV4 runner): PASSED")
+    print("[7] WeakReference memory-leak regression checks (Model & KTV4 runner & Dataset): PASSED")
 
     print("\nALL TRAINING & KTV4 UNIT CHECKS PASSED.")
 

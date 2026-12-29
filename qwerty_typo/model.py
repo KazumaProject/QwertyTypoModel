@@ -35,12 +35,16 @@ from .vocab import (
     MAX_EN_LEFT_CTX_CHARS,
     MAX_RO_INPUT_LEN,
     MAX_SEQ_LEN,
+    MAX_SEQ_LEN_EN,
+    MAX_SEQ_LEN_RO,
     PAD_TOKEN,
+    RO_DISALLOWED_TAG_IDS,
     SEP_TOKEN,
     SWAP_NEXT_TAG,
     TAG_TO_ID,
     TAG_VOCAB,
     UNK_TOKEN,
+    VALID_TASKS,
     apply_qwerty_tags,
     encode_en_input,
     encode_ro_input,
@@ -48,6 +52,71 @@ from .vocab import (
 
 KTV4_MAGIC = b"KTV4"
 KTV4_FORMAT_VERSION = 1
+
+# All preset dimensions satisfy ARM NEON SDOT / 4-lane alignment:
+# d_model % 16 == 0, d_ff % 16 == 0, (d_model // n_heads) % 4 == 0
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "en_v4_2mb": {
+        "task": "en",
+        "d_model": 192,
+        "n_heads": 6,
+        "num_layers": 5,
+        "d_ff": 768,
+        "max_len": MAX_SEQ_LEN_EN,
+    },
+    "ro_v4_2mb": {
+        "task": "ro",
+        "d_model": 192,
+        "n_heads": 6,
+        "num_layers": 5,
+        "d_ff": 768,
+        "max_len": MAX_SEQ_LEN_RO,
+    },
+    "en_v4_1_8mb": {
+        "task": "en",
+        "d_model": 192,
+        "n_heads": 6,
+        "num_layers": 4,
+        "d_ff": 768,
+        "max_len": MAX_SEQ_LEN_EN,
+    },
+    "ro_v4_1_8mb": {
+        "task": "ro",
+        "d_model": 192,
+        "n_heads": 6,
+        "num_layers": 4,
+        "d_ff": 768,
+        "max_len": MAX_SEQ_LEN_RO,
+    },
+    "unified_v4_5mb": {
+        "task": "unified",
+        "d_model": 256,
+        "n_heads": 8,
+        "num_layers": 6,
+        "d_ff": 1024,
+        "max_len": MAX_SEQ_LEN,
+    },
+}
+
+
+def default_preset_for_task(task: str) -> str:
+    if task == "en":
+        return "en_v4_2mb"
+    if task == "ro":
+        return "ro_v4_2mb"
+    if task == "unified":
+        return "unified_v4_5mb"
+    raise ValueError(f"Unknown task {task!r}; expected one of {VALID_TASKS}")
+
+
+def ktv4_bin_filename_for_task(task: str) -> str:
+    if task == "en":
+        return "model_qwerty_en_v4_int8.bin"
+    if task == "ro":
+        return "model_qwerty_ro_v4_int8.bin"
+    if task == "unified":
+        return "model_qwerty_v4_int8.bin"
+    raise ValueError(f"Unknown task {task!r}; expected one of {VALID_TASKS}")
 
 
 class PreLNEncoderBlock(nn.Module):
@@ -97,7 +166,7 @@ class PreLNEncoderBlock(nn.Module):
 
 
 class QwertyTypoV4Model(nn.Module):
-    """Unified English + Romaji QWERTY typo correction encoder (KTV4 INT8 NEON compatible)."""
+    """English-only, Romaji-only, or unified QWERTY typo correction encoder (KTV4 INT8 NEON compatible)."""
 
     def __init__(
         self,
@@ -110,8 +179,12 @@ class QwertyTypoV4Model(nn.Module):
         max_len: int = MAX_SEQ_LEN,
         dropout: float = 0.1,
         pad_id: int = CHAR_TO_ID[PAD_TOKEN],
+        task: str = "unified",
     ):
         super().__init__()
+        if task not in VALID_TASKS:
+            raise ValueError(f"Invalid task {task!r}; expected one of {VALID_TASKS}")
+        self.task = task
         self.vocab_size = vocab_size
         self.num_tags = num_tags
         self.d_model = d_model
@@ -120,6 +193,7 @@ class QwertyTypoV4Model(nn.Module):
         self.d_ff = d_ff
         self.max_len = max_len
         self.pad_id = pad_id
+        self.bos_id = CHAR_TO_ID[BOS_EN_TOKEN] if task == "en" else CHAR_TO_ID[BOS_RO_TOKEN]
 
         self.char_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
         self.pos_emb = nn.Embedding(max_len, d_model)
@@ -164,7 +238,8 @@ class QwertyTypoV4Model(nn.Module):
 
     def export_config(self) -> dict[str, Any]:
         return {
-            "model_type": "sumire_qwerty_typo_v4",
+            "model_type": f"sumire_qwerty_{self.task}_v4",
+            "task": self.task,
             "vocab_size": self.vocab_size,
             "num_tags": self.num_tags,
             "d_model": self.d_model,
@@ -173,7 +248,7 @@ class QwertyTypoV4Model(nn.Module):
             "d_ff": self.d_ff,
             "max_len": self.max_len,
             "pad_id": self.pad_id,
-            "bos_id": CHAR_TO_ID[BOS_RO_TOKEN],
+            "bos_id": self.bos_id,
             "bos_ro_id": CHAR_TO_ID[BOS_RO_TOKEN],
             "bos_en_id": CHAR_TO_ID[BOS_EN_TOKEN],
             "sep_id": CHAR_TO_ID[SEP_TOKEN],
@@ -212,7 +287,9 @@ def export_pt_to_ktv4_bin(
     d_ff = int(cfg["d_ff"])
     max_len = int(cfg["max_len"])
     pad_id = int(cfg["pad_id"])
-    bos_id = int(cfg.get("bos_id", CHAR_TO_ID[BOS_RO_TOKEN]))
+    task = str(cfg.get("task", "unified"))
+    default_bos = CHAR_TO_ID[BOS_EN_TOKEN] if task == "en" else CHAR_TO_ID[BOS_RO_TOKEN]
+    bos_id = int(cfg.get("bos_id", default_bos))
 
     def arr(key: str) -> np.ndarray:
         return sd[key].detach().cpu().float().numpy()
@@ -274,6 +351,9 @@ def export_pt_to_ktv4_bin(
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     size_mb = len(raw_bytes) / (1024 * 1024)
     return {
+        "task": task,
+        "bos_id": bos_id,
+        "max_len": max_len,
         "ktv4_bin_path": str(out_bin_path),
         "ktv4_bin_bytes": len(raw_bytes),
         "ktv4_bin_mb": round(size_mb, 3),
@@ -434,23 +514,42 @@ class KTV4Int8NumpyRunner:
         return self._qlinear_prequant(fq, fs, self.classifier)
 
 
-def safe_encode_input(mode: str, left_ctx: str, src: str) -> tuple[list[int], int, str]:
-    """Encode EN or RO input safely within `MAX_SEQ_LEN=96`, returning `(ids, edit_offset, clipped_src)`."""
+def safe_encode_input(
+    mode: str,
+    left_ctx: str,
+    src: str,
+    max_len: int = MAX_SEQ_LEN,
+) -> tuple[list[int], int, str]:
+    """Encode EN or RO input safely within `max_len`, returning `(ids, edit_offset, clipped_src)`."""
     if mode == "en":
-        ctx = left_ctx[-MAX_EN_LEFT_CTX_CHARS:] if len(left_ctx) > MAX_EN_LEFT_CTX_CHARS else left_ctx
-        max_src = MAX_SEQ_LEN - len(ctx) - 2
-        clipped = src[: max(1, max_src)]
+        ctx_budget = min(MAX_EN_LEFT_CTX_CHARS, max(0, max_len - 3))
+        ctx = left_ctx[-ctx_budget:] if ctx_budget > 0 and len(left_ctx) > ctx_budget else ("" if ctx_budget == 0 else left_ctx)
+        max_src = max(1, max_len - len(ctx) - 2)
+        clipped = src[:max_src]
         ids, edit_offset = encode_en_input(ctx, clipped)
         return ids, edit_offset, clipped
-    clipped = src[: min(MAX_RO_INPUT_LEN, MAX_SEQ_LEN - 1)]
+    max_src = min(MAX_RO_INPUT_LEN, max(1, max_len - 1))
+    clipped = src[:max_src]
     ids, edit_offset = encode_ro_input(clipped)
     return ids, edit_offset, clipped
+
+
+def _mask_disallowed_logits_for_mode(edit_logits: np.ndarray, mode: str) -> np.ndarray:
+    """Mask out tags that are invalid for `mode` (e.g., apostrophe tags in Romaji) before softmax."""
+    if mode != "ro":
+        return edit_logits
+    masked = np.array(edit_logits, dtype=np.float32, copy=True)
+    for tid in RO_DISALLOWED_TAG_IDS:
+        if 0 <= tid < masked.shape[-1]:
+            masked[:, tid] = -1e9
+    return masked
 
 
 def decode_qwerty_from_logits(
     src: str,
     edit_logits: np.ndarray,
     *,
+    mode: str = "en",
     tau: float = 0.78,
     max_keep_prob: float = 0.14,
     del_tau: Optional[float] = None,
@@ -466,7 +565,7 @@ def decode_qwerty_from_logits(
         del_tau = min(0.86, tau + 0.06)
     keep_id = TAG_TO_ID[KEEP_TAG]
     seq_len = len(src) + 1
-    logits = edit_logits[:seq_len]
+    logits = _mask_disallowed_logits_for_mode(edit_logits[:seq_len], mode)
     shifted = logits - logits.max(axis=-1, keepdims=True)
     exps = np.exp(shifted)
     probs = exps / exps.sum(axis=-1, keepdims=True)
@@ -500,6 +599,7 @@ def decode_qwerty_topk_from_logits(
     src: str,
     edit_logits: np.ndarray,
     *,
+    mode: str = "en",
     tau: float = 0.78,
     max_keep_prob: float = 0.14,
     del_tau: Optional[float] = None,
@@ -511,6 +611,7 @@ def decode_qwerty_topk_from_logits(
     primary = decode_qwerty_from_logits(
         src,
         edit_logits,
+        mode=mode,
         tau=tau,
         max_keep_prob=max_keep_prob,
         del_tau=del_tau,
@@ -525,7 +626,7 @@ def decode_qwerty_topk_from_logits(
         del_tau = min(0.86, tau + 0.06)
     keep_id = TAG_TO_ID[KEEP_TAG]
     seq_len = len(src) + 1
-    logits = edit_logits[:seq_len]
+    logits = _mask_disallowed_logits_for_mode(edit_logits[:seq_len], mode)
     shifted = logits - logits.max(axis=-1, keepdims=True)
     exps = np.exp(shifted)
     probs = exps / exps.sum(axis=-1, keepdims=True)
@@ -553,6 +654,8 @@ def decode_qwerty_topk_from_logits(
         for tid in np.argsort(p)[::-1][:3]:
             tid_i = int(tid)
             if tid_i == keep_id:
+                continue
+            if mode == "ro" and tid_i in RO_DISALLOWED_TAG_IDS:
                 continue
             tag = TAG_VOCAB[tid_i]
             if pos == 0 and not tag.startswith("$APPEND_"):
@@ -606,7 +709,7 @@ def predict_qwerty_batch(
         next_active: list[int] = []
         for start in range(0, len(active_indices), batch_size):
             batch_idxs = active_indices[start : start + batch_size]
-            encoded = [safe_encode_input(mode, ctxs[i], current[i]) for i in batch_idxs]
+            encoded = [safe_encode_input(mode, ctxs[i], current[i], max_len=model.max_len) for i in batch_idxs]
             max_t = max(len(ids) for ids, _, _ in encoded)
             inp = torch.full((len(batch_idxs), max_t), pad_id, dtype=torch.long)
             mask = torch.zeros((len(batch_idxs), max_t), dtype=torch.long)
@@ -629,6 +732,7 @@ def predict_qwerty_batch(
                 pred = decode_qwerty_from_logits(
                     clipped_src,
                     edit_logits,
+                    mode=mode,
                     tau=tau,
                     max_keep_prob=max_keep_prob,
                     del_tau=del_tau,
@@ -664,7 +768,7 @@ def predict_qwerty_topk_batch(
 
     for start in range(0, len(items), batch_size):
         chunk = items[start : start + batch_size]
-        encoded = [safe_encode_input(mode, ctx, src) for ctx, src in chunk]
+        encoded = [safe_encode_input(mode, ctx, src, max_len=model.max_len) for ctx, src in chunk]
         max_t = max(len(ids) for ids, _, _ in encoded)
         inp = torch.full((len(chunk), max_t), pad_id, dtype=torch.long)
         mask = torch.zeros((len(chunk), max_t), dtype=torch.long)
@@ -687,6 +791,7 @@ def predict_qwerty_topk_batch(
             cands = decode_qwerty_topk_from_logits(
                 clipped_src,
                 edit_logits,
+                mode=mode,
                 tau=tau,
                 max_keep_prob=max_keep_prob,
                 del_tau=del_tau,
@@ -724,6 +829,8 @@ def verify_ktv4_int8_parity(
 ) -> dict[str, Any]:
     """Compare FP32 PyTorch logits vs exported `KTV4` INT8 NumPy reference runner."""
     runner = KTV4Int8NumpyRunner(ktv4_bin_path)
+    assert runner.max_len == model.max_len, f"KTV4 header max_len mismatch: {runner.max_len} != {model.max_len}"
+    assert runner.bos_id == model.bos_id, f"KTV4 header bos_id mismatch: {runner.bos_id} != {model.bos_id}"
     model_cpu = model.to("cpu").eval()
 
     total_pos = 0
@@ -733,7 +840,7 @@ def verify_ktv4_int8_parity(
 
     with torch.no_grad():
         for mode, left_ctx, src in sample_inputs:
-            ids, edit_off, clipped = safe_encode_input(mode, left_ctx, src)
+            ids, edit_off, clipped = safe_encode_input(mode, left_ctx, src, max_len=model.max_len)
             inp = torch.tensor([ids], dtype=torch.long)
             mask = torch.ones_like(inp)
             pt_logits = model_cpu(inp, mask)[0].float().numpy()
@@ -746,12 +853,14 @@ def verify_ktv4_int8_parity(
             top1_agree += agree
             max_abs_diffs.append(float(np.max(np.abs(pt_edit - q_edit))))
 
-            pt_str = decode_qwerty_from_logits(clipped, pt_edit)
-            q_str = decode_qwerty_from_logits(clipped, q_edit)
+            pt_str = decode_qwerty_from_logits(clipped, pt_edit, mode=mode)
+            q_str = decode_qwerty_from_logits(clipped, q_edit, mode=mode)
             if pt_str == q_str:
                 exact_str_agree += 1
 
     return {
+        "max_len": runner.max_len,
+        "bos_id": runner.bos_id,
         "samples_checked": len(sample_inputs),
         "positions_checked": total_pos,
         "int8_top1_tag_parity": round(top1_agree / max(1, total_pos), 4),

@@ -34,6 +34,7 @@ from .model import (
 )
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
+    VALID_TASKS,
     decompose_to_passes,
     is_valid_en_word,
     normalize_en_left_context,
@@ -313,10 +314,10 @@ def evaluate_cases_ktv4_int8(
         ctx = str(rec.get("left_ctx") or "")
         cur = str(rec["src"])
         for _ in range(max_passes):
-            ids, edit_off, clipped = safe_encode_input(mode, ctx, cur)
+            ids, edit_off, clipped = safe_encode_input(mode, ctx, cur, max_len=runner.max_len)
             logits = runner.infer(ids)
             edit_logits = logits[edit_off : edit_off + len(clipped) + 1]
-            nxt = decode_qwerty_from_logits(clipped, edit_logits, tau=tau)
+            nxt = decode_qwerty_from_logits(clipped, edit_logits, mode=mode, tau=tau)
             if nxt == clipped:
                 break
             cur = nxt + cur[len(clipped) :]
@@ -411,50 +412,138 @@ def fetch_jfleg_test_cases(
     return noisy_pairs + clean_pairs
 
 
+def fetch_real_phone_en_test_cases(
+    clean_en_vocab: frozenset[str],
+    *,
+    hf_repo: str = "KazumaNaka/sumire-qwerty-typo-clean-v2",
+    token: Optional[str] = None,
+    max_clean: int = 1_000,
+) -> list[dict[str, Any]]:
+    """Download private sealed human QWERTY keystroke test split (`real_keystrokes/test_sealed.parquet`)
+    into a temporary directory and extract strictly eval-only single-word typo & clean cases.
+    """
+    from huggingface_hub import hf_hub_download
+
+    with tempfile.TemporaryDirectory(prefix="sumire_real_en_") as td:
+        p = hf_hub_download(
+            repo_id=hf_repo,
+            repo_type="dataset",
+            filename="real_keystrokes/test_sealed.parquet",
+            local_dir=td,
+            token=token,
+        )
+        rows = pq.read_table(p).to_pylist()
+
+    noisy_pairs: list[dict[str, Any]] = []
+    clean_pairs: list[dict[str, Any]] = []
+    seen_noisy: set[tuple[str, str]] = set()
+    seen_clean: set[tuple[str, str]] = set()
+
+    for r in rows:
+        dev = str(r.get("device") or "phone").lower()
+        cat_prefix = "real_phone" if dev == "phone" else f"real_{dev}"
+        src_toks = [m.group(0).lower() for m in _RE_EN_TOK.finditer(str(r.get("src") or ""))]
+        tgt_toks = [m.group(0).lower() for m in _RE_EN_TOK.finditer(str(r.get("tgt") or ""))]
+        sm = difflib.SequenceMatcher(a=src_toks, b=tgt_toks)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "replace" and (i2 - i1) == (j2 - j1):
+                for off in range(i2 - i1):
+                    sw = src_toks[i1 + off]
+                    tw = tgt_toks[j1 + off]
+                    if sw == tw or sw in clean_en_vocab or tw not in clean_en_vocab:
+                        continue
+                    if not (is_valid_en_word(sw) and is_valid_en_word(tw)):
+                        continue
+                    if len(sw) < 3 or not decompose_to_passes(sw, tw, max_passes=2):
+                        continue
+                    ctx = normalize_en_left_context(" ".join(src_toks[: i1 + off]))
+                    key = (ctx, sw)
+                    if key not in seen_noisy:
+                        seen_noisy.add(key)
+                        noisy_pairs.append(
+                            {
+                                "mode": "en",
+                                "category": f"{cat_prefix}_typo",
+                                "left_ctx": ctx,
+                                "src": sw,
+                                "tgt": tw,
+                            }
+                        )
+            elif tag == "equal" and len(clean_pairs) < max_clean:
+                for k in range(i1, i2):
+                    w = src_toks[k]
+                    if w in clean_en_vocab and len(w) >= 3:
+                        ctx = normalize_en_left_context(" ".join(src_toks[:k]))
+                        key = (ctx, w)
+                        if key not in seen_clean:
+                            seen_clean.add(key)
+                            clean_pairs.append(
+                                {
+                                    "mode": "en",
+                                    "category": f"{cat_prefix}_clean",
+                                    "left_ctx": ctx,
+                                    "src": w,
+                                    "tgt": w,
+                                }
+                            )
+                            if len(clean_pairs) >= max_clean:
+                                break
+
+    return noisy_pairs + clean_pairs
+
+
 def build_clean_safety_suite(
     clean_en_vocab: frozenset[str],
     val_en_rows: Sequence[dict[str, Any]],
     val_ro_rows: Sequence[dict[str, Any]],
     *,
+    task: str = "unified",
     max_words: int = 1_500,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Build dedicated Clean / Mid-Typing Prefix / Minimal-Pair over-correction safety tests."""
-    en_cases: list[dict[str, Any]] = [
-        {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "it_is", "src": "quiet", "tgt": "quiet"},
-        {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "it_is", "src": "quite", "tgt": "quite"},
-        {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "i_like", "src": "cars", "tgt": "cars"},
-        {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "i_like", "src": "cats", "tgt": "cats"},
-        {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "check_the", "src": "form", "tgt": "form"},
-        {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "come", "src": "from", "tgt": "from"},
-    ]
-    seen_en: set[tuple[str, str]] = {(c["left_ctx"], c["src"]) for c in en_cases}
+    if task not in VALID_TASKS:
+        raise ValueError(f"Invalid task {task!r}; expected one of {VALID_TASKS}")
 
-    for row in val_en_rows[:max_words]:
-        ctx = str(row.get("left_ctx") or "")
-        w = str(row["word"])
-        if w in clean_en_vocab and (ctx, w) not in seen_en:
-            seen_en.add((ctx, w))
-            en_cases.append({"mode": "en", "category": "clean_word", "left_ctx": ctx, "src": w, "tgt": w})
-        if len(w) >= 6:
-            pref = w[: max(3, len(w) - 2)]
-            if (ctx, pref) not in seen_en:
-                seen_en.add((ctx, pref))
-                en_cases.append({"mode": "en", "category": "clean_prefix", "left_ctx": ctx, "src": pref, "tgt": pref})
+    en_cases: list[dict[str, Any]] = []
+    if task in ("en", "unified"):
+        en_cases = [
+            {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "it_is", "src": "quiet", "tgt": "quiet"},
+            {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "it_is", "src": "quite", "tgt": "quite"},
+            {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "i_like", "src": "cars", "tgt": "cars"},
+            {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "i_like", "src": "cats", "tgt": "cats"},
+            {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "check_the", "src": "form", "tgt": "form"},
+            {"mode": "en", "category": "minimal_pair_clean", "left_ctx": "come", "src": "from", "tgt": "from"},
+        ]
+        seen_en: set[tuple[str, str]] = {(c["left_ctx"], c["src"]) for c in en_cases}
 
-    ro_cases: list[dict[str, Any]] = [
-        {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "watasihakau", "tgt": "watasihakau"},
-        {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "watasihakaku", "tgt": "watasihakaku"},
-        {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "honwonomu", "tgt": "honwonomu"},
-        {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "honwoyomu", "tgt": "honwoyomu"},
-    ]
-    seen_ro: set[str] = {c["src"] for c in ro_cases}
-    for row in val_ro_rows[: max_words // 2]:
-        kana = str(row["kana"])
-        for profile in ("hepburn", "kunrei", "mixed"):
-            rm = kana_to_romaji(kana, profile=profile)
-            if rm and rm not in seen_ro:
-                seen_ro.add(rm)
-                ro_cases.append({"mode": "ro", "category": f"clean_{profile}", "left_ctx": "", "src": rm, "tgt": rm})
+        for row in val_en_rows[:max_words]:
+            ctx = str(row.get("left_ctx") or "")
+            w = str(row["word"])
+            if w in clean_en_vocab and (ctx, w) not in seen_en:
+                seen_en.add((ctx, w))
+                en_cases.append({"mode": "en", "category": "clean_word", "left_ctx": ctx, "src": w, "tgt": w})
+            if len(w) >= 6:
+                pref = w[: max(3, len(w) - 2)]
+                if (ctx, pref) not in seen_en:
+                    seen_en.add((ctx, pref))
+                    en_cases.append({"mode": "en", "category": "clean_prefix", "left_ctx": ctx, "src": pref, "tgt": pref})
+
+    ro_cases: list[dict[str, Any]] = []
+    if task in ("ro", "unified"):
+        ro_cases = [
+            {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "watasihakau", "tgt": "watasihakau"},
+            {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "watasihakaku", "tgt": "watasihakaku"},
+            {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "honwonomu", "tgt": "honwonomu"},
+            {"mode": "ro", "category": "minimal_pair_clean", "left_ctx": "", "src": "honwoyomu", "tgt": "honwoyomu"},
+        ]
+        seen_ro: set[str] = {c["src"] for c in ro_cases}
+        for row in val_ro_rows[: max_words // 2]:
+            kana = str(row["kana"])
+            for profile in ("hepburn", "kunrei", "mixed"):
+                rm = kana_to_romaji(kana, profile=profile)
+                if rm and rm not in seen_ro:
+                    seen_ro.add(rm)
+                    ro_cases.append({"mode": "ro", "category": f"clean_{profile}", "left_ctx": "", "src": rm, "tgt": rm})
 
     return en_cases, ro_cases
 

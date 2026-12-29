@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Train, calibrate (Val-only), export (`KTV4` INT8), verify INT8 parity, and evaluate
-Sumire QWERTY English & Romaji Typo Correction Model.
+Sumire QWERTY English-only (`--task en`), Romaji-only (`--task ro`), or unified typo correction models.
 
 Key engineering guarantees:
   - HF-native data loading with strict `MANIFEST.json` SHA-256 & `qa_all_passed` gate.
-  - Round-12 dynamic noise + input-level `EvalLeakGuard` (zero overlap with Gold 600 & Val).
+  - Round-12 dynamic noise + input-level `EvalLeakGuard` (zero overlap with Gold & Val).
+  - Independent compact presets (`en_v4_2mb` ~2.28 MB, `ro_v4_2mb` ~2.30 MB) 100% compatible
+    with Sumire's pure-C++ ARM NEON engine (`kana_typo_neon.cpp`).
   - Supports `cuda` (BF16/FP16), `mps` (BF16 autocast verified!), and `cpu` cleanly.
   - Model selection & `tau_en`/`tau_ro` sweeps run STRICTLY on internal `val_en`/`val_ro` ONLY.
-  - Held-out evaluation on Gold 600, Clean/Prefix safety suite, JFLEG real human typos,
+  - Held-out evaluation on Gold 300/600, Clean/Prefix safety suite, JFLEG real human typos,
+    sealed real phone EN keystrokes (`KazumaNaka/sumire-qwerty-typo-clean-v2`),
     and optional local official AJIMEE v1/v2 & Anthy benchmarks.
-  - Atomic upload of artifacts (`best_model.pt`, `model_qwerty_v4_int8.bin`, `eval_report.json`,
-    `error_analysis_fp_fn.json`, vocabs, config, README) to Hugging Face Model Repo +
-    optional Google Drive checkpoint backup for cross-session resume.
+  - Atomic upload of artifacts (`best_model.pt`, task-specific `model_qwerty_*_v4_int8.bin`,
+    `eval_report.json`, `error_analysis_fp_fn.json`, vocabs, config, README) to Hugging Face
+    Model Repo + optional Google Drive checkpoint backup for cross-session resume.
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ from qwerty_typo.evaluator import (
     evaluate_cases_ktv4_int8,
     evaluate_cases_pytorch,
     fetch_jfleg_test_cases,
+    fetch_real_phone_en_test_cases,
     load_custom_eval_jsonl,
     load_official_ajimee_splits,
     load_official_anthy_cases,
@@ -58,9 +62,12 @@ from qwerty_typo.evaluator import (
     sweep_tau_on_val,
 )
 from qwerty_typo.model import (
+    MODEL_PRESETS,
     KTV4Int8NumpyRunner,
     QwertyTypoV4Model,
+    default_preset_for_task,
     export_pt_to_ktv4_bin,
+    ktv4_bin_filename_for_task,
     verify_ktv4_int8_parity,
 )
 from qwerty_typo.vocab import (
@@ -70,6 +77,7 @@ from qwerty_typo.vocab import (
     SWAP_NEXT_TAG,
     TAG_TO_ID,
     TAG_VOCAB,
+    VALID_TASKS,
 )
 
 
@@ -148,11 +156,15 @@ def _verify_all_trainable_grads(model: nn.Module) -> dict[str, Any]:
     }
 
 
-def _backup_checkpoint_to_drive(src_dir: Path, drive_backup_dir: Optional[Path]) -> None:
+def _backup_checkpoint_to_drive(
+    src_dir: Path,
+    drive_backup_dir: Optional[Path],
+    ktv4_bin_name: str,
+) -> None:
     if drive_backup_dir is None:
         return
     drive_backup_dir.mkdir(parents=True, exist_ok=True)
-    for fname in ("last_checkpoint.pt", "best_model.pt", "config.json", "eval_report.json", "model_qwerty_v4_int8.bin"):
+    for fname in ("last_checkpoint.pt", "best_model.pt", "config.json", "eval_report.json", ktv4_bin_name):
         sp = src_dir / fname
         if sp.is_file():
             tmp = drive_backup_dir / f".{fname}.tmp"
@@ -165,6 +177,7 @@ def _upload_model_artifacts_to_hf(
     hf_model_repo: str,
     hf_model_prefix: str,
     token: Optional[str],
+    ktv4_bin_name: str,
 ) -> None:
     from huggingface_hub import CommitOperationAdd, HfApi
 
@@ -175,7 +188,7 @@ def _upload_model_artifacts_to_hf(
 
     publish_files = [
         "best_model.pt",
-        "model_qwerty_v4_int8.bin",
+        ktv4_bin_name,
         "config.json",
         "char_vocab.json",
         "tag_vocab.json",
@@ -205,41 +218,81 @@ def _upload_model_artifacts_to_hf(
 
 
 def _write_model_card(out_dir: Path, config: dict[str, Any], report: dict[str, Any]) -> None:
+    task = str(report.get("task", config.get("task", "unified")))
     en_gold = report.get("gold_en_300", {})
     ro_gold = report.get("gold_ro_300", {})
     ro_kana = ro_gold.get("kana_metrics", {})
     jfleg = report.get("jfleg_real_en", {})
+    real_phone = report.get("real_phone_en_sealed", {})
     ktv4 = report.get("ktv4_export", {})
     parity = report.get("ktv4_int8_parity", {})
+
+    title_map = {
+        "en": "English-Only",
+        "ro": "Romaji-Only",
+        "unified": "Unified English & Romaji",
+    }
+    if task == "en":
+        lang_block = "- en"
+    elif task == "ro":
+        lang_block = "- ja"
+    else:
+        lang_block = "- en\n- ja"
+
+    rows: list[str] = []
+    if task in ("en", "unified") and en_gold:
+        rows.append(
+            f"| **Gold EN 300** | {en_gold.get('f05', 0)*100:.2f}% | {en_gold.get('precision', 0)*100:.2f}% | {en_gold.get('recall', 0)*100:.2f}% | {en_gold.get('top3_recall', 0)*100:.2f}% | {en_gold.get('clean_acc', 0)*100:.2f}% | {en_gold.get('fpr', 0)*100:.2f}% |"
+        )
+    if task in ("en", "unified") and jfleg and "f05" in jfleg:
+        rows.append(
+            f"| **JFLEG Real EN** | {jfleg.get('f05', 0)*100:.2f}% | {jfleg.get('precision', 0)*100:.2f}% | {jfleg.get('recall', 0)*100:.2f}% | {jfleg.get('top3_recall', 0)*100:.2f}% | {jfleg.get('clean_acc', 0)*100:.2f}% | {jfleg.get('fpr', 0)*100:.2f}% |"
+        )
+    if task in ("en", "unified") and real_phone and "f05" in real_phone:
+        rows.append(
+            f"| **Real Phone EN (sealed)** | {real_phone.get('f05', 0)*100:.2f}% | {real_phone.get('precision', 0)*100:.2f}% | {real_phone.get('recall', 0)*100:.2f}% | {real_phone.get('top3_recall', 0)*100:.2f}% | {real_phone.get('clean_acc', 0)*100:.2f}% | {real_phone.get('fpr', 0)*100:.2f}% |"
+        )
+    if task in ("ro", "unified") and ro_gold:
+        rows.append(
+            f"| **Gold RO 300 (Romaji)** | {ro_gold.get('f05', 0)*100:.2f}% | {ro_gold.get('precision', 0)*100:.2f}% | {ro_gold.get('recall', 0)*100:.2f}% | {ro_gold.get('top3_recall', 0)*100:.2f}% | {ro_gold.get('clean_acc', 0)*100:.2f}% | {ro_gold.get('fpr', 0)*100:.2f}% |"
+        )
+        rows.append(
+            f"| **Gold RO 300 (Kana)** | {ro_kana.get('kana_f05', 0)*100:.2f}% | {ro_kana.get('kana_precision', 0)*100:.2f}% | {ro_kana.get('kana_recall', 0)*100:.2f}% | — | {ro_kana.get('kana_clean_acc', 0)*100:.2f}% | {ro_kana.get('kana_fpr', 0)*100:.2f}% |"
+        )
+    table_rows = "\n".join(rows)
+    tau_parts = []
+    if task in ("en", "unified"):
+        tau_parts.append(f"`tau_en={report.get('tau_en')}`")
+    if task in ("ro", "unified"):
+        tau_parts.append(f"`tau_ro={report.get('tau_ro')}`")
+    tau_line = ", ".join(tau_parts)
 
     readme = f"""---
 license: apache-2.0
 language:
-- en
-- ja
+{lang_block}
 tags:
 - ime
 - qwerty
 - typo-correction
 - ktv4
 - int8
+- {task}
 ---
 
-# Sumire QWERTY English & Romaji Typo Correction Model (`KTV4`)
+# Sumire QWERTY {title_map.get(task, task)} Typo Correction Model (`KTV4`)
 
-- **Architecture**: {config['num_layers']}-layer Pre-LN Transformer Encoder (`d_model={config['d_model']}`, `n_heads={config['n_heads']}`, `d_ff={config['d_ff']}`, **{config['num_params']:,} params**, **{ktv4.get('ktv4_bin_mb', '?')} MB INT8 `KTV4`**)
-- **Vocab**: `char_vocab={config['vocab_size']}`, `tag_vocab={config['num_tags']}`, `max_len={config['max_len']}`
+- **Task / Preset**: `{task}` / `{report.get('preset', 'custom')}` (`bos_id={config.get('bos_id')}`, binary=`{report.get('ktv4_bin_filename', '')}`)
+- **Architecture**: {config['num_layers']}-layer Pre-LN Transformer Encoder (`d_model={config['d_model']}`, `n_heads={config['n_heads']}`, `d_ff={config['d_ff']}`, `max_len={config['max_len']}`, **{config['num_params']:,} params**, **{ktv4.get('ktv4_bin_mb', '?')} MB INT8 `KTV4`**)
+- **Vocab**: `char_vocab={config['vocab_size']}`, `tag_vocab={config['num_tags']}`
 - **Corpus**: `{report.get('corpus_repo')}/{report.get('corpus_prefix')}` (`git_sha={report.get('git_sha', '')[:8]}`)
-- **Calibrated Thresholds (Val-only sweep)**: `tau_en={report.get('tau_en')}`, `tau_ro={report.get('tau_ro')}`
+- **Calibrated Thresholds (Val-only sweep)**: {tau_line}
 
 ## Held-Out Evaluation Summary (Zero Tuning on Held-Out Splits)
 
 | Benchmark | F0.5 | Precision | Recall | Top-3 Recall | Clean Acc | FPR |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Gold EN 300** | {en_gold.get('f05', 0)*100:.2f}% | {en_gold.get('precision', 0)*100:.2f}% | {en_gold.get('recall', 0)*100:.2f}% | {en_gold.get('top3_recall', 0)*100:.2f}% | {en_gold.get('clean_acc', 0)*100:.2f}% | {en_gold.get('fpr', 0)*100:.2f}% |
-| **JFLEG Real EN** | {jfleg.get('f05', 0)*100:.2f}% | {jfleg.get('precision', 0)*100:.2f}% | {jfleg.get('recall', 0)*100:.2f}% | {jfleg.get('top3_recall', 0)*100:.2f}% | {jfleg.get('clean_acc', 0)*100:.2f}% | {jfleg.get('fpr', 0)*100:.2f}% |
-| **Gold RO 300 (Romaji)** | {ro_gold.get('f05', 0)*100:.2f}% | {ro_gold.get('precision', 0)*100:.2f}% | {ro_gold.get('recall', 0)*100:.2f}% | {ro_gold.get('top3_recall', 0)*100:.2f}% | {ro_gold.get('clean_acc', 0)*100:.2f}% | {ro_gold.get('fpr', 0)*100:.2f}% |
-| **Gold RO 300 (Kana)** | {ro_kana.get('kana_f05', 0)*100:.2f}% | {ro_kana.get('kana_precision', 0)*100:.2f}% | {ro_kana.get('kana_recall', 0)*100:.2f}% | — | {ro_kana.get('kana_clean_acc', 0)*100:.2f}% | {ro_kana.get('kana_fpr', 0)*100:.2f}% |
+{table_rows}
 
 - **KTV4 INT8 Parity**: top-1 tag agreement `{parity.get('int8_top1_tag_parity', 0)*100:.2f}%`, decoded string agreement `{parity.get('int8_decoded_str_parity', 0)*100:.2f}%`.
 """
@@ -247,7 +300,9 @@ tags:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Train & evaluate Sumire QWERTY English + Romaji KTV4 model.")
+    p = argparse.ArgumentParser(description="Train & evaluate Sumire QWERTY English-only, Romaji-only, or unified KTV4 model.")
+    p.add_argument("--task", type=str, default="unified", choices=list(VALID_TASKS))
+    p.add_argument("--preset", type=str, default="auto", choices=["auto", *sorted(MODEL_PRESETS.keys())])
     p.add_argument("--hf-dataset-repo", type=str, default="KazumaNaka/sumire-qwerty-typo-corpus-v1")
     p.add_argument("--corpus-prefix", type=str, default="pilot")
     p.add_argument("--local-corpus-dir", type=Path, default=None, help="Optional local verified corpus dir (dry-run)")
@@ -258,17 +313,18 @@ def main() -> None:
 
     p.add_argument("--epochs", type=int, default=8)
     p.add_argument("--batch-size", type=int, default=384)
-    p.add_argument("--ro-repeat", type=int, default=2, help="Repeat factor for RO rows per epoch (2 -> balanced 1:1 on Pilot)")
-    p.add_argument("--lr", type=float, default=8e-4)
+    p.add_argument("--ro-repeat", type=int, default=0, help="0 -> task default (1 for ro/en, 2 for unified)")
+    p.add_argument("--lr", type=float, default=0.0, help="0 -> task default (1e-3 for en/ro, 8e-4 for unified)")
     p.add_argument("--weight-decay", type=float, default=0.01)
-    p.add_argument("--d-model", type=int, default=256)
-    p.add_argument("--n-heads", type=int, default=8)
-    p.add_argument("--num-layers", type=int, default=6)
-    p.add_argument("--d-ff", type=int, default=1024)
+    p.add_argument("--d-model", type=int, default=0, help="0 -> preset value")
+    p.add_argument("--n-heads", type=int, default=0, help="0 -> preset value")
+    p.add_argument("--num-layers", type=int, default=0, help="0 -> preset value")
+    p.add_argument("--d-ff", type=int, default=0, help="0 -> preset value")
+    p.add_argument("--max-len", type=int, default=0, help="0 -> preset value")
     p.add_argument("--dropout", type=float, default=0.1)
-    p.add_argument("--edit-loss-weight", type=float, default=1.6)
-    p.add_argument("--delete-swap-loss-weight", type=float, default=2.0)
-    p.add_argument("--append-loss-weight", type=float, default=2.2)
+    p.add_argument("--edit-loss-weight", type=float, default=0.0, help="0 -> task default")
+    p.add_argument("--delete-swap-loss-weight", type=float, default=0.0, help="0 -> task default")
+    p.add_argument("--append-loss-weight", type=float, default=0.0, help="0 -> task default")
     p.add_argument("--label-smoothing", type=float, default=0.005)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
@@ -282,10 +338,46 @@ def main() -> None:
     p.add_argument("--max-steps-per-epoch", type=int, default=0, help=">0 for fast E2E smoke test")
     p.add_argument("--verify-grad-flow", action="store_true", help="Assert non-zero finite gradients on all trainable params")
     p.add_argument("--skip-jfleg", action="store_true", help="Skip downloading public JFLEG test benchmark")
+    p.add_argument("--skip-real-phone-en", action="store_true", help="Skip downloading sealed real phone EN benchmark")
     p.add_argument("--ajimee-v2-dir", type=Path, default=None, help="Optional local official AJIMEE v1/v2 dir (eval only)")
     p.add_argument("--anthy-jsonl", type=Path, default=None, help="Optional local official Anthy jsonl (eval only)")
     p.add_argument("--ro-real-keylog-jsonl", type=Path, default=None, help="Optional real smartphone RO keylog jsonl")
+    p.add_argument("--en-real-keylog-jsonl", type=Path, default=None, help="Optional real smartphone EN keylog jsonl")
     args = p.parse_args()
+
+    task = args.task
+    need_en = task in ("en", "unified")
+    need_ro = task in ("ro", "unified")
+    preset_name = default_preset_for_task(task) if args.preset == "auto" else args.preset
+    preset_cfg = MODEL_PRESETS[preset_name]
+    if preset_cfg["task"] != task:
+        raise ValueError(f"Preset {preset_name!r} is for task={preset_cfg['task']!r}, cannot use with --task {task!r}")
+
+    d_model = args.d_model if args.d_model > 0 else int(preset_cfg["d_model"])
+    n_heads = args.n_heads if args.n_heads > 0 else int(preset_cfg["n_heads"])
+    num_layers = args.num_layers if args.num_layers > 0 else int(preset_cfg["num_layers"])
+    d_ff = args.d_ff if args.d_ff > 0 else int(preset_cfg["d_ff"])
+    max_len = args.max_len if args.max_len > 0 else int(preset_cfg["max_len"])
+    ktv4_bin_name = ktv4_bin_filename_for_task(task)
+
+    if task == "en":
+        lr = args.lr if args.lr > 0 else 1e-3
+        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.5
+        del_swap_w = args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.9
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.1
+        ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
+    elif task == "ro":
+        lr = args.lr if args.lr > 0 else 1e-3
+        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
+        del_swap_w = args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.2
+        ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
+    else:
+        lr = args.lr if args.lr > 0 else 8e-4
+        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
+        del_swap_w = args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.2
+        ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 2
 
     t0_all = time.time()
     torch.manual_seed(args.seed)
@@ -295,14 +387,20 @@ def main() -> None:
     device, use_bf16, use_fp16 = _select_device(args.device)
     if args.no_bf16:
         use_bf16 = False
+    print(
+        f"[CFG] task={task} preset={preset_name} bin={ktv4_bin_name} lr={lr} "
+        f"weights=(edit={edit_w}, del_swap={del_swap_w}, append={append_w}) ro_repeat={ro_repeat}",
+        flush=True,
+    )
     print(f"[DEVICE] {device} | bf16={use_bf16} | fp16={use_fp16}", flush=True)
 
     hf_token = os.environ.get("HF_TOKEN", "").strip() or None
-    tmp_staging = Path(tempfile.mkdtemp(prefix="sumire_qwerty_train_data_"))
+    tmp_staging = Path(tempfile.mkdtemp(prefix=f"sumire_qwerty_{task}_train_data_"))
 
     try:
         # 1. Load strictly verified corpus split + build Round-12 guards & internal Val
         data = load_corpus_split(
+            task=task,
             hf_repo=args.hf_dataset_repo,
             path_prefix=args.corpus_prefix,
             staging_dir=tmp_staging,
@@ -313,35 +411,37 @@ def main() -> None:
             token=hf_token,
         )
         print(
-            f"[DATA] Loaded EN={len(data.en_rows):,}, RO={len(data.ro_rows):,} (ro_repeat={args.ro_repeat}), "
+            f"[DATA] Loaded EN={len(data.en_rows):,}, RO={len(data.ro_rows):,} (ro_repeat={ro_repeat}), "
             f"ValEN={len(data.val_en_rows):,}, ValRO={len(data.val_ro_rows):,}, "
             f"GoldEN={len(data.gold_en)}, GoldRO={len(data.gold_ro)}, "
             f"ambig_set={len(data.ambig_ctx_free_typos):,}",
             flush=True,
         )
 
-        val_en_cases, val_ro_cases = build_deterministic_val_cases(data, val_seed=202604)
+        val_en_cases, val_ro_cases = build_deterministic_val_cases(data, task=task, val_seed=202604)
         print(
             f"[VAL] Materialized internal deterministic Val: EN={len(val_en_cases):,}, RO={len(val_ro_cases):,}",
             flush=True,
         )
 
-        train_ds = DynamicQwertyTrainDataset(data, ro_repeat=args.ro_repeat, seed=args.seed)
+        train_ds = DynamicQwertyTrainDataset(data, task=task, max_len=max_len, ro_repeat=ro_repeat, seed=args.seed)
         est_lens = train_ds.estimated_lengths()
         sampler = LengthBucketBatchSampler(est_lens, batch_size=args.batch_size, seed=args.seed)
 
         # 2. Build KTV4-compatible model
         model = QwertyTypoV4Model(
-            d_model=args.d_model,
-            n_heads=args.n_heads,
-            num_layers=args.num_layers,
-            d_ff=args.d_ff,
+            d_model=d_model,
+            n_heads=n_heads,
+            num_layers=num_layers,
+            d_ff=d_ff,
+            max_len=max_len,
             dropout=args.dropout,
+            task=task,
         ).to(device)
         config = model.export_config()
         print(
-            f"[MODEL] QwertyTypoV4Model params={config['num_params']:,} "
-            f"(L={args.num_layers}, d={args.d_model}, H={args.n_heads}, d_ff={args.d_ff})",
+            f"[MODEL] QwertyTypoV4Model[{task}] params={config['num_params']:,} "
+            f"(L={num_layers}, d={d_model}, H={n_heads}, d_ff={d_ff}, max_len={max_len}, bos_id={config['bos_id']})",
             flush=True,
         )
 
@@ -351,20 +451,20 @@ def main() -> None:
 
         # 3. Balanced edit-tag loss weights (computed in FP32 for stability!)
         keep_id = TAG_TO_ID[KEEP_TAG]
-        class_weights = torch.full((len(TAG_VOCAB),), args.edit_loss_weight, dtype=torch.float32, device=device)
+        class_weights = torch.full((len(TAG_VOCAB),), edit_w, dtype=torch.float32, device=device)
         class_weights[keep_id] = 1.0
         for tid, tname in enumerate(TAG_VOCAB):
             if tname == DELETE_TAG or tname == SWAP_NEXT_TAG:
-                class_weights[tid] = args.delete_swap_loss_weight
+                class_weights[tid] = del_swap_w
             elif tname.startswith("$APPEND_"):
-                class_weights[tid] = args.append_loss_weight
+                class_weights[tid] = append_w
         criterion = nn.CrossEntropyLoss(
             weight=class_weights,
             ignore_index=-100,
             label_smoothing=args.label_smoothing,
         )
 
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.weight_decay)
         steps_per_ep = min(len(sampler), args.max_steps_per_epoch) if args.max_steps_per_epoch > 0 else len(sampler)
         total_steps = max(1, args.epochs * steps_per_ep)
         warmup_steps = max(1, int(total_steps * 0.05))
@@ -394,10 +494,12 @@ def main() -> None:
         if args.resume and ckpt_last.is_file():
             ckpt = torch.load(ckpt_last, map_location=device, weights_only=False)
             ckpt_cfg = ckpt.get("config", {})
-            for k in ("vocab_size", "num_tags", "d_model", "n_heads", "num_layers", "d_ff", "max_len"):
-                if int(ckpt_cfg.get(k, -1)) != int(config[k]):
+            for k in ("task", "bos_id", "vocab_size", "num_tags", "d_model", "n_heads", "num_layers", "d_ff", "max_len"):
+                expected = config[k]
+                actual = ckpt_cfg.get(k, "unified" if k == "task" else -1)
+                if actual != expected:
                     raise RuntimeError(
-                        f"Checkpoint config mismatch on {k}: ckpt={ckpt_cfg.get(k)} vs current={config[k]}. "
+                        f"Checkpoint config mismatch on {k}: ckpt={actual!r} vs current={expected!r}. "
                         "Use a new RUN_ID or disable --resume."
                     )
             model.load_state_dict(ckpt["model"])
@@ -477,38 +579,56 @@ def main() -> None:
             del loader
             avg_loss = total_loss / max(1, steps)
 
-            # Monitor strictly on internal Val ONLY (NEVER peek at Gold 600 or official benchmarks!)
-            m_en = evaluate_cases_pytorch(
-                model, val_en_mon, mode="en", device=device, tau=0.80, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False
-            )
-            m_ro = evaluate_cases_pytorch(
-                model, val_ro_mon, mode="ro", device=device, tau=0.80, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False
-            )
-            ro_k = m_ro["kana_metrics"]
-            val_score = (
-                0.35 * m_en["f05"]
-                + 0.15 * m_en["clean_acc"]
-                + 0.35 * ro_k["kana_f05"]
-                + 0.15 * ro_k["kana_clean_acc"]
-            )
+            # Monitor strictly on internal Val ONLY (NEVER peek at Gold or official benchmarks!)
+            m_en: dict[str, Any] = {}
+            m_ro: dict[str, Any] = {}
+            ro_k: dict[str, Any] = {}
+            if need_en:
+                m_en = evaluate_cases_pytorch(
+                    model, val_en_mon, mode="en", device=device, tau=0.80, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False
+                )
+            if need_ro:
+                m_ro = evaluate_cases_pytorch(
+                    model, val_ro_mon, mode="ro", device=device, tau=0.80, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False
+                )
+                ro_k = m_ro["kana_metrics"]
+
+            if task == "en":
+                val_score = 0.70 * m_en["f05"] + 0.30 * m_en["clean_acc"]
+                val_msg = f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}%"
+            elif task == "ro":
+                val_score = 0.70 * ro_k["kana_f05"] + 0.30 * ro_k["kana_clean_acc"]
+                val_msg = f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
+            else:
+                val_score = (
+                    0.35 * m_en["f05"]
+                    + 0.15 * m_en["clean_acc"]
+                    + 0.35 * ro_k["kana_f05"]
+                    + 0.15 * ro_k["kana_clean_acc"]
+                )
+                val_msg = (
+                    f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}% | "
+                    f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
+                )
+
             dt = time.time() - t_ep
-            ep_rec = {
+            ep_rec: dict[str, Any] = {
                 "epoch": epoch + 1,
                 "steps": steps,
                 "elapsed_sec": round(dt, 1),
                 "train_loss": round(avg_loss, 4),
-                "val_en_f05": m_en["f05"],
-                "val_en_clean": m_en["clean_acc"],
-                "val_ro_kana_f05": ro_k["kana_f05"],
-                "val_ro_kana_clean": ro_k["kana_clean_acc"],
                 "val_score": round(val_score, 4),
             }
+            if need_en:
+                ep_rec["val_en_f05"] = m_en["f05"]
+                ep_rec["val_en_clean"] = m_en["clean_acc"]
+            if need_ro:
+                ep_rec["val_ro_kana_f05"] = ro_k["kana_f05"]
+                ep_rec["val_ro_kana_clean"] = ro_k["kana_clean_acc"]
             epoch_history.append(ep_rec)
             print(
                 f"Epoch {epoch+1:02d}/{args.epochs} ({dt:.1f}s, {steps} steps) | loss={avg_loss:.4f} | "
-                f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}% | "
-                f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}% | "
-                f"score={val_score:.4f}",
+                f"{val_msg} | score={val_score:.4f}",
                 flush=True,
             )
 
@@ -538,81 +658,131 @@ def main() -> None:
                 },
                 ckpt_last,
             )
-            _backup_checkpoint_to_drive(args.out_dir, args.drive_backup_dir)
+            _backup_checkpoint_to_drive(args.out_dir, args.drive_backup_dir, ktv4_bin_name)
             _clear_device_cache(device)
 
-        # 5. Load best checkpoint, calibrate `tau_en` and `tau_ro` STRICTLY on internal Val ONLY
+        # 5. Load best checkpoint, calibrate `tau_en` and/or `tau_ro` STRICTLY on internal Val ONLY
+        if not ckpt_best.is_file():
+            raise RuntimeError(f"Missing best checkpoint at {ckpt_best}; cannot calibrate/export.")
         best_ckpt = torch.load(ckpt_best, map_location=device, weights_only=False)
         model.load_state_dict(best_ckpt["model"])
         model.eval()
 
-        tau_en, val_en_sweep = sweep_tau_on_val(
-            model, val_en_cases, mode="en", device=device, batch_size=args.batch_size, use_bf16=use_bf16
-        )
-        tau_ro, val_ro_sweep = sweep_tau_on_val(
-            model, val_ro_cases, mode="ro", device=device, batch_size=args.batch_size, use_bf16=use_bf16
-        )
-        print(f"[CALIBRATION] Val-only optimal thresholds: tau_en={tau_en:.2f}, tau_ro={tau_ro:.2f}", flush=True)
+        tau_en: Optional[float] = None
+        tau_ro: Optional[float] = None
+        val_en_sweep: dict[str, Any] = {}
+        val_ro_sweep: dict[str, Any] = {}
+        if need_en:
+            tau_en, val_en_sweep = sweep_tau_on_val(
+                model, val_en_cases, mode="en", device=device, batch_size=args.batch_size, use_bf16=use_bf16
+            )
+        if need_ro:
+            tau_ro, val_ro_sweep = sweep_tau_on_val(
+                model, val_ro_cases, mode="ro", device=device, batch_size=args.batch_size, use_bf16=use_bf16
+            )
+        print(f"[CALIBRATION] Val-only optimal thresholds: tau_en={tau_en}, tau_ro={tau_ro}", flush=True)
 
         # 6. Full Held-Out Evaluation Suite (zero tuning on held-out sets!)
-        val_en_full = evaluate_cases_pytorch(model, val_en_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
-        val_ro_full = evaluate_cases_pytorch(model, val_ro_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
-        gold_en_res = evaluate_cases_pytorch(model, data.gold_en, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
-        gold_ro_res = evaluate_cases_pytorch(model, data.gold_ro, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
-
-        clean_en_suite, clean_ro_suite = build_clean_safety_suite(data.clean_en_vocab, data.val_en_rows, data.val_ro_rows)
-        safety_en_res = evaluate_cases_pytorch(model, clean_en_suite, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
-        safety_ro_res = evaluate_cases_pytorch(model, clean_ro_suite, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
-
+        clean_en_suite, clean_ro_suite = build_clean_safety_suite(
+            data.clean_en_vocab, data.val_en_rows, data.val_ro_rows, task=task
+        )
+        val_en_full: dict[str, Any] = {}
+        val_ro_full: dict[str, Any] = {}
+        gold_en_res: dict[str, Any] = {}
+        gold_ro_res: dict[str, Any] = {}
+        safety_en_res: dict[str, Any] = {}
+        safety_ro_res: dict[str, Any] = {}
         jfleg_res: dict[str, Any] = {}
-        if not args.skip_jfleg:
-            try:
-                jfleg_cases = fetch_jfleg_test_cases(data.clean_en_vocab)
-                jfleg_res = evaluate_cases_pytorch(model, jfleg_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
-                print(
-                    f"[JFLEG REAL EN] n={jfleg_res['n']} (typos={jfleg_res['noisy_total']}, clean={jfleg_res['clean_total']}) | "
-                    f"F0.5={jfleg_res['f05']*100:.2f}% P={jfleg_res['precision']*100:.2f}% R={jfleg_res['recall']*100:.2f}% "
-                    f"Top3={jfleg_res.get('top3_recall', 0)*100:.2f}% Clean={jfleg_res['clean_acc']*100:.2f}%",
-                    flush=True,
-                )
-            except Exception as exc:
-                jfleg_res = {"error": str(exc)}
-                print(f"[WARN] Skipped JFLEG download: {exc}", flush=True)
-
+        real_phone_en_res: dict[str, Any] = {}
+        official_en_res: dict[str, Any] = {}
         official_ja_res: dict[str, Any] = {}
-        if args.ajimee_v2_dir is not None:
-            for split_name, split_cases in load_official_ajimee_splits(args.ajimee_v2_dir).items():
-                if split_cases:
-                    r = evaluate_cases_pytorch(model, split_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
-                    official_ja_res[split_name] = strip_error_examples(r)
-        if args.anthy_jsonl is not None:
-            anthy_cases = load_official_anthy_cases(args.anthy_jsonl)
-            if anthy_cases:
-                r = evaluate_cases_pytorch(model, anthy_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
-                official_ja_res["anthy"] = strip_error_examples(r)
-        if args.ro_real_keylog_jsonl is not None and args.ro_real_keylog_jsonl.is_file():
-            keylog_cases = load_custom_eval_jsonl(args.ro_real_keylog_jsonl, mode="ro")
-            if keylog_cases:
-                r = evaluate_cases_pytorch(model, keylog_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
-                official_ja_res["real_mobile_keylog_ro"] = strip_error_examples(r)
+
+        if need_en:
+            assert tau_en is not None
+            val_en_full = evaluate_cases_pytorch(model, val_en_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+            gold_en_res = evaluate_cases_pytorch(model, data.gold_en, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+            safety_en_res = evaluate_cases_pytorch(model, clean_en_suite, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+
+            if not args.skip_jfleg:
+                try:
+                    jfleg_cases = fetch_jfleg_test_cases(data.clean_en_vocab)
+                    jfleg_res = evaluate_cases_pytorch(model, jfleg_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+                    print(
+                        f"[JFLEG REAL EN] n={jfleg_res['n']} (typos={jfleg_res['noisy_total']}, clean={jfleg_res['clean_total']}) | "
+                        f"F0.5={jfleg_res['f05']*100:.2f}% P={jfleg_res['precision']*100:.2f}% R={jfleg_res['recall']*100:.2f}% "
+                        f"Top3={jfleg_res.get('top3_recall', 0)*100:.2f}% Clean={jfleg_res['clean_acc']*100:.2f}%",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    jfleg_res = {"error": str(exc)}
+                    print(f"[WARN] Skipped JFLEG download: {exc}", flush=True)
+
+            if not args.skip_real_phone_en:
+                try:
+                    phone_cases = fetch_real_phone_en_test_cases(data.clean_en_vocab, token=hf_token)
+                    real_phone_en_res = evaluate_cases_pytorch(model, phone_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+                    print(
+                        f"[REAL PHONE EN SEALED] n={real_phone_en_res['n']} (typos={real_phone_en_res['noisy_total']}, clean={real_phone_en_res['clean_total']}) | "
+                        f"F0.5={real_phone_en_res['f05']*100:.2f}% P={real_phone_en_res['precision']*100:.2f}% R={real_phone_en_res['recall']*100:.2f}% "
+                        f"Top3={real_phone_en_res.get('top3_recall', 0)*100:.2f}% Clean={real_phone_en_res['clean_acc']*100:.2f}%",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    real_phone_en_res = {"error": str(exc)}
+                    print(f"[WARN] Skipped sealed real phone EN benchmark: {exc}", flush=True)
+
+            if args.en_real_keylog_jsonl is not None and args.en_real_keylog_jsonl.is_file():
+                en_keylog_cases = load_custom_eval_jsonl(args.en_real_keylog_jsonl, mode="en")
+                if en_keylog_cases:
+                    r = evaluate_cases_pytorch(model, en_keylog_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+                    official_en_res["real_mobile_keylog_en"] = strip_error_examples(r)
+
+        if need_ro:
+            assert tau_ro is not None
+            val_ro_full = evaluate_cases_pytorch(model, val_ro_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
+            gold_ro_res = evaluate_cases_pytorch(model, data.gold_ro, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
+            safety_ro_res = evaluate_cases_pytorch(model, clean_ro_suite, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+
+            if args.ajimee_v2_dir is not None:
+                for split_name, split_cases in load_official_ajimee_splits(args.ajimee_v2_dir).items():
+                    if split_cases:
+                        r = evaluate_cases_pytorch(model, split_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+                        official_ja_res[split_name] = strip_error_examples(r)
+            if args.anthy_jsonl is not None:
+                anthy_cases = load_official_anthy_cases(args.anthy_jsonl)
+                if anthy_cases:
+                    r = evaluate_cases_pytorch(model, anthy_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+                    official_ja_res["anthy"] = strip_error_examples(r)
+            if args.ro_real_keylog_jsonl is not None and args.ro_real_keylog_jsonl.is_file():
+                keylog_cases = load_custom_eval_jsonl(args.ro_real_keylog_jsonl, mode="ro")
+                if keylog_cases:
+                    r = evaluate_cases_pytorch(model, keylog_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
+                    official_ja_res["real_mobile_keylog_ro"] = strip_error_examples(r)
 
         # 7. Export KTV4 INT8 binary & verify numerical parity against PyTorch FP32
-        ktv4_path = args.out_dir / "model_qwerty_v4_int8.bin"
+        ktv4_path = args.out_dir / ktv4_bin_name
         ktv4_info = export_pt_to_ktv4_bin(ckpt_best, ktv4_path)
-        parity_samples = [
-            ("en", str(c.get("left_ctx") or ""), str(c["src"])) for c in data.gold_en[:24]
-        ] + [
-            ("ro", "", str(c["src"])) for c in data.gold_ro[:24]
-        ]
+        parity_samples: list[tuple[str, str, str]] = []
+        if need_en:
+            parity_samples.extend(
+                ("en", str(c.get("left_ctx") or ""), str(c["src"])) for c in data.gold_en[: (48 if task == "en" else 24)]
+            )
+        if need_ro:
+            parity_samples.extend(
+                ("ro", "", str(c["src"])) for c in data.gold_ro[: (48 if task == "ro" else 24)]
+            )
         parity_info = verify_ktv4_int8_parity(model, ktv4_path, parity_samples)
-        # Also evaluate the actual INT8 binary on a 60-sample Gold slice (30 EN + 30 RO)
+        # Also evaluate the actual INT8 binary directly on a Gold slice
         int8_runner = KTV4Int8NumpyRunner(ktv4_path)
-        int8_gold_en_30 = strip_error_examples(evaluate_cases_ktv4_int8(int8_runner, data.gold_en[:30], mode="en", tau=tau_en))
-        int8_gold_ro_30 = strip_error_examples(evaluate_cases_ktv4_int8(int8_runner, data.gold_ro[:30], mode="ro", tau=tau_ro))
+        int8_gold_en_30 = strip_error_examples(evaluate_cases_ktv4_int8(int8_runner, data.gold_en[:30], mode="en", tau=tau_en)) if (need_en and tau_en is not None) else {}
+        int8_gold_ro_30 = strip_error_examples(evaluate_cases_ktv4_int8(int8_runner, data.gold_ro[:30], mode="ro", tau=tau_ro)) if (need_ro and tau_ro is not None) else {}
         del int8_runner
         _clear_device_cache(device)
 
         report: dict[str, Any] = {
+            "task": task,
+            "preset": preset_name,
+            "ktv4_bin_filename": ktv4_bin_name,
             "git_sha": _git_sha(),
             "corpus_repo": args.hf_dataset_repo,
             "corpus_prefix": args.corpus_prefix,
@@ -626,13 +796,15 @@ def main() -> None:
             "epoch_history": epoch_history,
             "val_en_sweep": val_en_sweep,
             "val_ro_sweep": val_ro_sweep,
-            "val_en_full": strip_error_examples(val_en_full),
-            "val_ro_full": strip_error_examples(val_ro_full),
-            "gold_en_300": strip_error_examples(gold_en_res),
-            "gold_ro_300": strip_error_examples(gold_ro_res),
-            "safety_clean_en": strip_error_examples(safety_en_res),
-            "safety_clean_ro": strip_error_examples(safety_ro_res),
-            "jfleg_real_en": strip_error_examples(jfleg_res) if isinstance(jfleg_res, dict) else {},
+            "val_en_full": strip_error_examples(val_en_full) if val_en_full else {},
+            "val_ro_full": strip_error_examples(val_ro_full) if val_ro_full else {},
+            "gold_en_300": strip_error_examples(gold_en_res) if gold_en_res else {},
+            "gold_ro_300": strip_error_examples(gold_ro_res) if gold_ro_res else {},
+            "safety_clean_en": strip_error_examples(safety_en_res) if safety_en_res else {},
+            "safety_clean_ro": strip_error_examples(safety_ro_res) if safety_ro_res else {},
+            "jfleg_real_en": strip_error_examples(jfleg_res) if jfleg_res else {},
+            "real_phone_en_sealed": strip_error_examples(real_phone_en_res) if real_phone_en_res else {},
+            "official_en_benchmarks": official_en_res,
             "official_ja_benchmarks": official_ja_res,
             "ktv4_export": ktv4_info,
             "ktv4_int8_parity": parity_info,
@@ -641,14 +813,16 @@ def main() -> None:
         }
 
         error_analysis = {
-            "gold_en_top_fp": gold_en_res.get("top_fp_examples", []),
-            "gold_en_top_fn": gold_en_res.get("top_fn_examples", []),
-            "gold_ro_top_fp": gold_ro_res.get("top_fp_examples", []),
-            "gold_ro_top_fn": gold_ro_res.get("top_fn_examples", []),
+            "gold_en_top_fp": gold_en_res.get("top_fp_examples", []) if gold_en_res else [],
+            "gold_en_top_fn": gold_en_res.get("top_fn_examples", []) if gold_en_res else [],
+            "gold_ro_top_fp": gold_ro_res.get("top_fp_examples", []) if gold_ro_res else [],
+            "gold_ro_top_fn": gold_ro_res.get("top_fn_examples", []) if gold_ro_res else [],
             "jfleg_top_fp": jfleg_res.get("top_fp_examples", []) if isinstance(jfleg_res, dict) else [],
             "jfleg_top_fn": jfleg_res.get("top_fn_examples", []) if isinstance(jfleg_res, dict) else [],
-            "safety_en_top_fp": safety_en_res.get("top_fp_examples", []),
-            "safety_ro_top_fp": safety_ro_res.get("top_fp_examples", []),
+            "real_phone_en_top_fp": real_phone_en_res.get("top_fp_examples", []) if isinstance(real_phone_en_res, dict) else [],
+            "real_phone_en_top_fn": real_phone_en_res.get("top_fn_examples", []) if isinstance(real_phone_en_res, dict) else [],
+            "safety_en_top_fp": safety_en_res.get("top_fp_examples", []) if safety_en_res else [],
+            "safety_ro_top_fp": safety_ro_res.get("top_fp_examples", []) if safety_ro_res else [],
         }
 
         (args.out_dir / "eval_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -656,36 +830,50 @@ def main() -> None:
             json.dumps(error_analysis, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         _write_model_card(args.out_dir, config, report)
-        _backup_checkpoint_to_drive(args.out_dir, args.drive_backup_dir)
+        _backup_checkpoint_to_drive(args.out_dir, args.drive_backup_dir, ktv4_bin_name)
 
-        print("\n=== FINAL PILOT/PRODUCTION EVALUATION SUMMARY ===", flush=True)
+        print(f"\n=== FINAL EVALUATION SUMMARY (task={task}, preset={preset_name}) ===", flush=True)
+        if need_en and gold_en_res and tau_en is not None:
+            print(
+                f"GOLD EN 300 (tau={tau_en:.2f}): F0.5={gold_en_res['f05']*100:.2f}% "
+                f"P={gold_en_res['precision']*100:.2f}% R={gold_en_res['recall']*100:.2f}% "
+                f"Top3={gold_en_res.get('top3_recall', 0)*100:.2f}% Clean={gold_en_res['clean_acc']*100:.2f}% "
+                f"FPR={gold_en_res['fpr']*100:.2f}%",
+                flush=True,
+            )
+            print(
+                f"SAFETY CLEAN EN: Clean={safety_en_res['clean_acc']*100:.2f}% (n={safety_en_res['n']})",
+                flush=True,
+            )
+        if need_ro and gold_ro_res and tau_ro is not None:
+            ro_km = gold_ro_res["kana_metrics"]
+            print(
+                f"GOLD RO 300 (tau={tau_ro:.2f}): Romaji F0.5={gold_ro_res['f05']*100:.2f}% Top3={gold_ro_res.get('top3_recall', 0)*100:.2f}% | "
+                f"Kana F0.5={ro_km['kana_f05']*100:.2f}% P={ro_km['kana_precision']*100:.2f}% R={ro_km['kana_recall']*100:.2f}% "
+                f"KanaClean={ro_km['kana_clean_acc']*100:.2f}% KanaFPR={ro_km['kana_fpr']*100:.2f}%",
+                flush=True,
+            )
+            print(
+                f"SAFETY CLEAN RO: KanaClean={safety_ro_res['kana_metrics']['kana_clean_acc']*100:.2f}% (n={safety_ro_res['n']})",
+                flush=True,
+            )
+        if official_ja_res:
+            for sname, sres in official_ja_res.items():
+                km = sres.get("kana_metrics", {})
+                print(
+                    f"OFFICIAL JA [{sname}] (n={sres['n']}): KanaClean={km.get('kana_clean_acc', 0)*100:.2f}% "
+                    f"KanaFPR={km.get('kana_fpr', 0)*100:.2f}%",
+                    flush=True,
+                )
         print(
-            f"GOLD EN 300 (tau={tau_en:.2f}): F0.5={gold_en_res['f05']*100:.2f}% "
-            f"P={gold_en_res['precision']*100:.2f}% R={gold_en_res['recall']*100:.2f}% "
-            f"Top3={gold_en_res.get('top3_recall', 0)*100:.2f}% Clean={gold_en_res['clean_acc']*100:.2f}% "
-            f"FPR={gold_en_res['fpr']*100:.2f}%",
-            flush=True,
-        )
-        ro_km = gold_ro_res["kana_metrics"]
-        print(
-            f"GOLD RO 300 (tau={tau_ro:.2f}): Romaji F0.5={gold_ro_res['f05']*100:.2f}% Top3={gold_ro_res.get('top3_recall', 0)*100:.2f}% | "
-            f"Kana F0.5={ro_km['kana_f05']*100:.2f}% P={ro_km['kana_precision']*100:.2f}% R={ro_km['kana_recall']*100:.2f}% "
-            f"KanaClean={ro_km['kana_clean_acc']*100:.2f}% KanaFPR={ro_km['kana_fpr']*100:.2f}%",
-            flush=True,
-        )
-        print(
-            f"SAFETY CLEAN: EN Clean={safety_en_res['clean_acc']*100:.2f}% (n={safety_en_res['n']}) | "
-            f"RO KanaClean={safety_ro_res['kana_metrics']['kana_clean_acc']*100:.2f}% (n={safety_ro_res['n']})",
-            flush=True,
-        )
-        print(
-            f"KTV4 INT8 ({ktv4_info['ktv4_bin_mb']} MB): tag_parity={parity_info['int8_top1_tag_parity']*100:.2f}% "
+            f"KTV4 INT8 ({ktv4_bin_name}, {ktv4_info['ktv4_bin_mb']} MB, bos_id={ktv4_info['bos_id']}, max_len={ktv4_info['max_len']}): "
+            f"tag_parity={parity_info['int8_top1_tag_parity']*100:.2f}% "
             f"str_parity={parity_info['int8_decoded_str_parity']*100:.2f}%",
             flush=True,
         )
 
         if args.hf_model_repo:
-            _upload_model_artifacts_to_hf(args.out_dir, args.hf_model_repo, args.hf_model_prefix, hf_token)
+            _upload_model_artifacts_to_hf(args.out_dir, args.hf_model_repo, args.hf_model_prefix, hf_token, ktv4_bin_name)
 
     finally:
         shutil.rmtree(tmp_staging, ignore_errors=True)

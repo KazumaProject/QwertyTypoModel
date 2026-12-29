@@ -57,10 +57,16 @@ TAG_TO_ID: dict[str, int] = {t: idx for idx, t in enumerate(TAG_VOCAB)}
 TAG_SET: frozenset[str] = frozenset(TAG_VOCAB)
 
 MAX_SEQ_LEN = 96
+MAX_SEQ_LEN_EN = 56  # 1 (<BOS_EN>) + 16 (left_ctx) + 1 (<SEP>) + 32 (word) = 50 (+ 6 margin for 2-pass)
+MAX_SEQ_LEN_RO = 84  # 1 (<BOS_RO>) + 80 (romaji) = 81 (+ 3 margin for 2-pass)
 MAX_EN_LEFT_CTX_CHARS = 16
 MAX_EN_LEFT_CTX_WORDS = 3
 MAX_EN_WORD_LEN = 32
 MAX_RO_INPUT_LEN = 80
+
+VALID_TASKS: tuple[str, ...] = ("en", "ro", "unified")
+RO_DISALLOWED_TAGS: frozenset[str] = frozenset({"$REPLACE_'", "$APPEND_'"})
+RO_DISALLOWED_TAG_IDS: frozenset[int] = frozenset(TAG_TO_ID[t] for t in RO_DISALLOWED_TAGS)
 
 assert len(CHAR_VOCAB) == 48, f"Expected 48 char tokens, got {len(CHAR_VOCAB)}"
 assert len(TAG_VOCAB) == 59, f"Expected 59 tag tokens, got {len(TAG_VOCAB)}"
