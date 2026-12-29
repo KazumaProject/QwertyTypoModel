@@ -7,9 +7,9 @@ Both dedicated models share the single-source-of-truth `CHAR_VOCAB=48` / `TAG_VO
 
 | Task | Preset | Architecture | `max_len` | `bos_id` | Output Binary | Params | INT8 Size |
 | :--- | :--- | :--- | :---: | :---: | :--- | :---: | :---: |
-| **English (`en`)** | `en_v4_2mb` (default) | 5L, `d=192`, `H=6`, `d_ff=768` | `56` | `3` (`<BOS_EN>`) | `model_qwerty_en_v4_int8.bin` | 2,255,291 | **2.28 MB** |
+| **English (`en`)** | `en_v4_2mb` (default) | 5L, `d=192`, `H=6`, `d_ff=768` | `56` | `3` (`<BOS_EN>`) | `model_qwerty_en_v4_int8.bin` | 2,256,059 | **2.28 MB** |
 | **Romaji (`ro`)** | `ro_v4_2mb` (default) | 5L, `d=192`, `H=6`, `d_ff=768` | `84` | `2` (`<BOS_RO>`) | `model_qwerty_ro_v4_int8.bin` | 2,261,435 | **2.30 MB** |
-| English compact | `en_v4_1_8mb` | 4L, `d=192`, `H=6`, `d_ff=768` | `56` | `3` (`<BOS_EN>`) | `model_qwerty_en_v4_int8.bin` | 1,810,427 | 1.84 MB |
+| English compact | `en_v4_1_8mb` | 4L, `d=192`, `H=6`, `d_ff=768` | `56` | `3` (`<BOS_EN>`) | `model_qwerty_en_v4_int8.bin` | 1,811,195 | 1.84 MB |
 | Romaji compact | `ro_v4_1_8mb` | 4L, `d=192`, `H=6`, `d_ff=768` | `84` | `2` (`<BOS_RO>`) | `model_qwerty_ro_v4_int8.bin` | 1,816,571 | 1.86 MB |
 | Unified (legacy) | `unified_v4_5mb` | 6L, `d=256`, `H=8`, `d_ff=1024` | `96` | `2` (`<BOS_RO>`) | `model_qwerty_v4_int8.bin` | 4,791,099 | 4.79 MB |
 

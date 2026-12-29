@@ -211,7 +211,7 @@ def main() -> None:
     assert len(long_en_ids) <= MAX_SEQ_LEN_EN, f"EN clipping guard failed: len={len(long_en_ids)}"
     long_ro_ids, _, _ = safe_encode_input("ro", "", "a" * 150, max_len=MAX_SEQ_LEN_RO)
     assert len(long_ro_ids) <= MAX_SEQ_LEN_RO, f"RO clipping guard failed: len={len(long_ro_ids)}"
-    preds = predict_qwerty_batch(model, [("i_like", "cats"), ("", "a" * 120)], mode="en", device=torch.device("cpu"))
+    preds = predict_qwerty_batch(model, [("i_like", "cats"), ("", "a" * 120)], mode="en", device=device, use_bf16=use_bf16)
     assert len(preds) == 2
     print("[4] 2-axis decoder, Top-K branching, RO apostrophe ban, and EN/RO max_len clipping guard: PASSED")
 
