@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import itertools
 import json
 import math
 import os
@@ -35,7 +36,7 @@ from typing import Any, Optional
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -80,6 +81,20 @@ from qwerty_typo.vocab import (
     TAG_VOCAB,
     VALID_TASKS,
 )
+
+
+class _SkipBatchSampler(Sampler[list[int]]):
+    """Skip `skip_batches` leading batches from an underlying batch sampler for fast mid-epoch resume."""
+
+    def __init__(self, base: Sampler[list[int]], skip_batches: int):
+        self.base = base
+        self.skip_batches = max(0, int(skip_batches))
+
+    def __iter__(self):
+        return itertools.islice(iter(self.base), self.skip_batches, None)
+
+    def __len__(self) -> int:
+        return max(0, len(self.base) - self.skip_batches)
 
 
 class ModelEMA:
@@ -417,6 +432,7 @@ def main() -> None:
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--save-every-steps", type=int, default=0, help=">0 saves mid-epoch backup every N steps")
     p.add_argument("--seed", type=int, default=42)
 
     p.add_argument("--max-en-rows", type=int, default=0, help=">0 for fast E2E verification")
@@ -451,7 +467,7 @@ def main() -> None:
         lr = args.lr if args.lr > 0 else 1e-3
         edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
         del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
-            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.6
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.8
         )
         swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
             args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
@@ -462,7 +478,7 @@ def main() -> None:
         lr = args.lr if args.lr > 0 else 1e-3
         edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.7
         del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
-            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.5
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.7
         )
         swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
             args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
@@ -473,7 +489,7 @@ def main() -> None:
         lr = args.lr if args.lr > 0 else 8e-4
         edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
         del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
-            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.6
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.8
         )
         swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
             args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
@@ -622,6 +638,7 @@ def main() -> None:
                     print(f"[RESUME] Restored {fn} from {args.drive_backup_dir}", flush=True)
 
         start_epoch = 0
+        resume_step_in_epoch = 0
         best_val_score = -1.0
         if args.resume and ckpt_last.is_file():
             ckpt = torch.load(ckpt_last, map_location=device, weights_only=False)
@@ -639,9 +656,20 @@ def main() -> None:
             scheduler.load_state_dict(ckpt["scheduler"])
             if ema is not None and ckpt.get("ema") is not None:
                 ema.load_state_dict(ckpt["ema"], device)
-            start_epoch = int(ckpt["epoch"]) + 1
-            best_val_score = float(ckpt.get("best_val_score", -1.0))
-            print(f"[RESUME] Resuming from epoch {start_epoch} (best_val_score={best_val_score:.4f})", flush=True)
+            saved_step = int(ckpt.get("step_in_epoch", 0))
+            if saved_step > 0:
+                start_epoch = int(ckpt["epoch"])
+                resume_step_in_epoch = saved_step
+                best_val_score = float(ckpt.get("best_val_score", -1.0))
+                print(
+                    f"[RESUME] Resuming MID-EPOCH at epoch {start_epoch + 1} step {resume_step_in_epoch} "
+                    f"(best_val_score={best_val_score:.4f})",
+                    flush=True,
+                )
+            else:
+                start_epoch = int(ckpt["epoch"]) + 1
+                best_val_score = float(ckpt.get("best_val_score", -1.0))
+                print(f"[RESUME] Resuming from epoch {start_epoch} (best_val_score={best_val_score:.4f})", flush=True)
 
         grad_flow_info: Optional[dict[str, Any]] = None
         epoch_history: list[dict[str, Any]] = []
@@ -662,9 +690,12 @@ def main() -> None:
             train_ds.set_epoch(epoch)
             sampler.set_epoch(epoch)
             eff_workers = args.num_workers if device.type == "cuda" else 0
+            eff_sampler: Sampler[list[int]] = (
+                _SkipBatchSampler(sampler, resume_step_in_epoch) if resume_step_in_epoch > 0 else sampler
+            )
             loader = DataLoader(
                 train_ds,
-                batch_sampler=sampler,
+                batch_sampler=eff_sampler,
                 num_workers=eff_workers,
                 pin_memory=(device.type == "cuda"),
                 collate_fn=collate_qwerty_batch,
@@ -673,7 +704,8 @@ def main() -> None:
 
             model.train()
             total_loss = 0.0
-            steps = 0
+            steps = resume_step_in_epoch
+            steps_run = 0
             for input_ids, attention_mask, labels in loader:
                 input_ids = input_ids.to(device, non_blocking=non_blk)
                 attention_mask = attention_mask.to(device, non_blocking=non_blk)
@@ -717,11 +749,33 @@ def main() -> None:
                 scheduler.step()
                 total_loss += float(loss.item())
                 steps += 1
+                steps_run += 1
+                if args.save_every_steps > 0 and (steps % args.save_every_steps) == 0 and steps < steps_per_ep:
+                    torch.save(
+                        {
+                            "model": model.state_dict(),
+                            "optimizer": optimizer.state_dict(),
+                            "scheduler": scheduler.state_dict(),
+                            "ema": ema.state_dict() if ema is not None else None,
+                            "config": config,
+                            "epoch": epoch,
+                            "step_in_epoch": steps,
+                            "best_val_score": best_val_score,
+                            "git_sha": _git_sha(),
+                        },
+                        ckpt_last,
+                    )
+                    _backup_checkpoint_to_drive(args.out_dir, args.drive_backup_dir, ktv4_bin_name)
+                    print(
+                        f"[CKPT] Mid-epoch backup at epoch {epoch + 1} step {steps}/{steps_per_ep}",
+                        flush=True,
+                    )
                 if args.max_steps_per_epoch > 0 and steps >= args.max_steps_per_epoch:
                     break
 
             del loader
-            avg_loss = total_loss / max(1, steps)
+            resume_step_in_epoch = 0
+            avg_loss = total_loss / max(1, steps_run)
 
             # Monitor & checkpoint best strictly using EMA weights (when enabled) on internal Val ONLY
             m_en: dict[str, Any] = {}
@@ -830,6 +884,7 @@ def main() -> None:
                     "ema": ema.state_dict() if ema is not None else None,
                     "config": config,
                     "epoch": epoch,
+                    "step_in_epoch": 0,
                     "best_val_score": best_val_score,
                     "git_sha": _git_sha(),
                 },

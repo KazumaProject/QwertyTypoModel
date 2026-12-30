@@ -40,6 +40,7 @@ from qwerty_typo.qa import (
 MODE_MIN_FLOORS: dict[str, dict[str, int]] = {
     "smoke": {"en_rows": 6_000, "ro_rows": 3_000, "val_en_rows": 500, "val_ro_rows": 500},
     "pilot": {"en_rows": 300_000, "ro_rows": 150_000, "val_en_rows": 5_000, "val_ro_rows": 5_000},
+    "medium": {"en_rows": 10_000_000, "ro_rows": 5_000_000, "val_en_rows": 10_000, "val_ro_rows": 10_000},
     "full": {"en_rows": 30_000_000, "ro_rows": 15_000_000, "val_en_rows": 20_000, "val_ro_rows": 20_000},
 }
 

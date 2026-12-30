@@ -36,7 +36,7 @@ from qwerty_typo.model import (
     safe_encode_input,
     verify_ktv4_int8_parity,
 )
-from train_qwerty_typo import ModelEMA, _stratified_gold_slice
+from train_qwerty_typo import ModelEMA, _SkipBatchSampler, _stratified_gold_slice
 from qwerty_typo.vocab import (
     BOS_EN_TOKEN,
     BOS_RO_TOKEN,
@@ -272,8 +272,17 @@ def main() -> None:
 
     dp_en_70 = resolve_decoder_params(mode="en", tau=0.70)
     assert dp_en_70["max_keep_prob"] > 0.25, f"max_keep_prob still clamped at tau=0.70: {dp_en_70}"
+    dp_en_85 = resolve_decoder_params(mode="en", tau=0.85)
+    assert dp_en_85["del_tau"] <= 0.84, f"EN del_tau too high at tau=0.85: {dp_en_85}"
     dp_ro_65 = resolve_decoder_params(mode="ro", tau=0.65)
-    assert dp_ro_65["del_tau"] >= 0.84, f"RO del_tau too low at tau=0.65: {dp_ro_65}"
+    assert dp_ro_65["del_tau"] >= 0.82, f"RO del_tau too low at tau=0.65: {dp_ro_65}"
+    dp_ro_85 = resolve_decoder_params(mode="ro", tau=0.85)
+    assert dp_ro_85["del_tau"] <= 0.86, f"RO del_tau too high at tau=0.85: {dp_ro_85}"
+
+    # Verify _SkipBatchSampler deterministically skips k batches for mid-epoch resume
+    base_batches = [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]]
+    skipped = list(_SkipBatchSampler(base_batches, 2))
+    assert skipped == [[4, 5], [6, 7], [8, 9]] and len(_SkipBatchSampler(base_batches, 2)) == 3
 
     # Verify RO long-sequence concatenation emits >=55..<=84 tokens & EN contraction upsampling works
     long_data = CorpusSplitData(

@@ -571,9 +571,9 @@ def resolve_decoder_params(
         eff_max_keep = float(max_keep_prob)
     if del_tau is None:
         if mode == "ro":
-            eff_del_tau = max(0.84, min(0.92, round(eff_tau + 0.10, 4)))
+            eff_del_tau = max(0.82, min(0.86, round(eff_tau + 0.04, 4)))
         else:
-            eff_del_tau = max(0.80, min(0.90, round(eff_tau + 0.06, 4)))
+            eff_del_tau = max(0.78, min(0.84, round(eff_tau + 0.02, 4)))
     else:
         eff_del_tau = float(del_tau)
     return {

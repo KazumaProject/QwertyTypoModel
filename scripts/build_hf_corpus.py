@@ -870,6 +870,15 @@ def run_build(args: argparse.Namespace) -> None:
         rank_docs = 30_000
         cap_scale = en_target / 30_000_000
         path_prefix = args.path_prefix or "pilot"
+    elif args.mode == "medium":
+        en_target = 10_000_000
+        ro_target = 5_000_000
+        shard_size = 500_000
+        val_en_n = 10_000
+        val_ro_n = 10_000
+        rank_docs = 100_000
+        cap_scale = en_target / 30_000_000
+        path_prefix = args.path_prefix or "v1_15m"
     else:  # full
         en_target = 30_000_000
         ro_target = 15_000_000
@@ -888,7 +897,7 @@ def run_build(args: argparse.Namespace) -> None:
             dry_run_dir=Path(args.dry_run_dir) if args.dry_run_dir else None,
             batch_size=args.batch_commit_size,
             overwrite=bool(args.overwrite),
-            local_stage=(args.mode != "full"),
+            local_stage=args.mode in ("smoke", "pilot"),
         )
 
         # 1. Register ALL 300 Gold EN (incl. ALL 224 empty-ctx!) + ALL 300 Gold RO (incl. ALL 25 clean_prefix!)
@@ -1064,6 +1073,12 @@ def run_build(args: argparse.Namespace) -> None:
         _flush_en_shard(force=True)
         uploader.flush_staging()
 
+        # Free large EN dedup/cap tables BEFORE spawning SudachiPy ProcessPoolExecutor workers (prevents fork OOM!)
+        en_seen_hashes.clear()
+        en_counts.clear()
+        en_caps.clear()
+        gc.collect()
+
         # 5. Build Val RO + Train RO via parallel SudachiPy workers
         print(f"[RO] Building Val RO ({val_ro_n:,}) & Train RO ({ro_target:,}) with {args.workers} workers...", flush=True)
         val_ro_rows: list[dict[str, Any]] = []
@@ -1178,11 +1193,11 @@ def run_build(args: argparse.Namespace) -> None:
                     ),
                 ),
             ]
-            # Balance length buckets roughly (short<=6: 25%, mid 7-15: 45%, long 16-32: 30%)
+            # Balance length buckets with headroom (bucket 1+2 = 115%) so 5M/15M builds cannot deadlock if bucket 0 saturates
             bucket_caps = {
                 0: int(ro_target * 0.27),
-                1: int(ro_target * 0.48),
-                2: int(ro_target * 0.32),
+                1: int(ro_target * 0.60),
+                2: int(ro_target * 0.55),
             }
             bucket_counts: Counter[int] = Counter()
 
@@ -1312,7 +1327,7 @@ def run_build(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build HF-native Sumire QWERTY English & Romaji corpus.")
-    p.add_argument("--mode", choices=("smoke", "pilot", "full"), default="pilot")
+    p.add_argument("--mode", choices=("smoke", "pilot", "medium", "full"), default="pilot")
     p.add_argument("--hf-repo", type=str, default="KazumaNaka/sumire-qwerty-typo-corpus-v1")
     p.add_argument("--path-prefix", type=str, default="")
     p.add_argument("--dry-run-dir", type=str, default="", help="Write shards locally into a temp dir instead of HF push")

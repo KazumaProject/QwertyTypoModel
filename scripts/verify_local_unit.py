@@ -122,8 +122,8 @@ def main() -> None:
     assert len(short_words) <= 55, f"Too many junk <=2-char words in clean_vocab: {len(short_words)}"
     for must_have in ("the", "definitely", "tomorrow", "don't", "can't", "schedule", "sumire", "kotlin"):
         assert must_have in clean_vocab, f"Missing expected clean word: {must_have}"
-    # Verify EN cap headroom for pilot 300k and full 30M (must exceed target with top100 <= 12%)
-    for target, scale in ((300_000, 0.01), (30_000_000, 1.0)):
+    # Verify EN cap headroom for pilot 300k, medium 10M, and full 30M (must exceed target with top100 <= 12%)
+    for target, scale in ((300_000, 0.01), (10_000_000, 1.0 / 3.0), (30_000_000, 1.0)):
         top100 = sum(compute_en_word_cap(r, scale=scale)[0] for r in range(1, 101))
         top30k = sum(compute_en_word_cap(r, scale=scale)[0] for r in range(1, 30_001))
         assert top100 / target <= 0.12, f"Top-100 cap too high: {top100}/{target}"
@@ -420,8 +420,18 @@ def main() -> None:
                 ro_multi_sigs.add(sig)
     assert ro_omit_n / max(1, ro_tot_n) >= 0.14, f"RO omit share too low: {ro_omit_n}/{ro_tot_n}"
     assert len(ro_multi_sigs) >= 2, f"RO multi-edit signatures not diversified: {ro_multi_sigs}"
+
+    # (d) RO `nnn -> nn` (`ん+な行` -> `ん+母音`) omission ban (fixes `jibunnigai -> jibunnnigai` FPs!)
+    triple_n_kanas = ["じぶんに", "けんに", "じゅうしんにち", "げんいんになる", "ほんにんに", "ぜんいんに"]
+    triple_n_omits = 0
+    for i in range(5_000):
+        k = triple_n_kanas[i % len(triple_n_kanas)]
+        for sp in generate_ro_sample(k, rng, high_freq_kana, ja_valid_words=ja_words):
+            if len(sp.src) < len(sp.tgt) and sp.src.count("nnn") < sp.tgt.count("nnn"):
+                triple_n_omits += 1
+    assert triple_n_omits == 0, f"Found {triple_n_omits} forbidden nnn->nn RO omissions!"
     print(
-        f"[12] Pilot v2 noise regressions (0 dbl-vowel RO del, contractions drops+stems OK, "
+        f"[12] Pilot/Prod noise regressions (0 dbl-vowel RO del, 0 nnn->nn RO omit, contractions drops+stems OK, "
         f"omit EN={en_omit_n/en_tot_n*100:.1f}% RO={ro_omit_n/ro_tot_n*100:.1f}%, "
         f"multi_sigs EN={sorted(en_multi_sigs)} RO={sorted(ro_multi_sigs)}): PASSED"
     )

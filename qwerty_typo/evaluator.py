@@ -285,7 +285,7 @@ def sweep_decoder_params_on_val(
     for tau in taus:
         coupled_mkp = min(0.32, max(0.16, round(1.0 - tau + 0.02, 2)))
         tight_mkp = min(0.20, max(0.12, round(1.0 - tau - 0.06, 2)))
-        del_tau = max(0.84, min(0.92, round(tau + 0.10, 2))) if is_ro else max(0.80, min(0.90, round(tau + 0.06, 2)))
+        del_tau = max(0.82, min(0.86, round(tau + 0.04, 2))) if is_ro else max(0.78, min(0.84, round(tau + 0.02, 2)))
         for mkp in dict.fromkeys((coupled_mkp, tight_mkp)):
             for ta_keep, ta_top1 in ((0.02, 0.30), (0.03, 0.36), (0.04, 0.42)):
                 grid.append(

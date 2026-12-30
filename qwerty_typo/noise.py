@@ -362,6 +362,18 @@ def _inject_single_transposition(s: str, rng: random.Random) -> Optional[str]:
     return s[:pos] + s[pos + 1] + s[pos] + s[pos + 2 :]
 
 
+def _is_ro_triple_n(s: str, idx: int) -> bool:
+    """Return True if `s[idx]` belongs to a Romaji `nnn` sequence (`ん + な行`)."""
+    if idx < 0 or idx >= len(s) or s[idx] != "n":
+        return False
+    n = len(s)
+    return (
+        (idx >= 2 and s[idx - 2 : idx + 1] == "nnn")
+        or (1 <= idx <= n - 2 and s[idx - 1 : idx + 2] == "nnn")
+        or (idx <= n - 3 and s[idx : idx + 3] == "nnn")
+    )
+
+
 def _inject_single_omission(
     s: str,
     rng: random.Random,
@@ -380,8 +392,12 @@ def _inject_single_omission(
         return None
 
     # 1) Double-letter collapse (respects allow_trailing so trailing `nn`/`ii` is NEVER dropped when False!)
+    # For Romaji, never collapse `nnn` (`ん+な行`) into `nn` (`ん+母音`), which causes `nni -> nnni` hallucinations!
     max_dbl = n - 1 if allow_trailing else n - 2
-    doubles = [i for i in range(max_dbl) if s[i] == s[i + 1]]
+    doubles = [
+        i for i in range(max_dbl)
+        if s[i] == s[i + 1] and not (is_romaji and _is_ro_triple_n(s, i))
+    ]
     if doubles and rng.random() < 0.35:
         pos = rng.choice(doubles)
         return s[:pos] + s[pos + 1 :]
@@ -410,6 +426,7 @@ def _inject_single_omission(
     valid_pos = [
         i for i in range(1, hi + 1)
         if not (not is_romaji and s[i] == "'" and s.replace("'", "") not in UNAMBIGUOUS_CONTRACTION_DROPS)
+        and not (is_romaji and _is_ro_triple_n(s, i))
     ]
     if not valid_pos:
         return None
@@ -822,6 +839,10 @@ def generate_ro_sample(
             continue
         # Never train trailing `...n -> ...nn` (conflicts with unfinished `n` prefix!)
         if clean_ro.endswith("nn") and noisy == clean_ro[:-1]:
+            continue
+        # Never train `nnn -> nn` omissions (`ん+な行` -> `ん+母音/ヤ行`, e.g. `jibunnigai -> jibunnnigai`!),
+        # which causes `$APPEND_n` hallucinations on valid `ん+い/あ/う/え/お` compounds.
+        if len(noisy) < len(clean_ro) and noisy.count("nnn") < clean_ro.count("nnn"):
             continue
         # Never train trailing consonant insertion (`petto -> pettok`, `...kara -> ...karas`),
         # which is indistinguishable from mid-typing the next mora's consonant (Clean Prefix)!

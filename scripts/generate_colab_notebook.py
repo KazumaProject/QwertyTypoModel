@@ -51,8 +51,8 @@ def build_notebook() -> dict:
                 "- **Strict Permissive Licenses ONLY**: SCOWL-70 (US/GB/CA, no AU — HPND), FineWeb / FineWeb-2 `jpn_Jpan` (ODC-By 1.0), OpenAssistant `oasst2` / `llm-jp/oasst2-33k-ja` (Apache-2.0), SudachiDict core (Apache-2.0), Curated Guard (CC0-1.0).",
                 "- **Atomic QA-Before-Publish**: Builds into local `/tmp` (or isolated `_staging/` for `full`), runs **100% full-corpus 8-Gate QA** (including Gate 0 completeness, strict **input-level eval isolation** for ALL 300 Gold EN + ALL 300 Gold RO + Val, and **100% full-corpus dynamic noise/conflict auditing** on smoke & pilot), and publishes atomically to HF with `MANIFEST.json` SHA-256 checksums **ONLY if all 8 gates PASS**.",
                 "- **No Mixed Shards**: Refuses to mix into an existing prefix unless `OVERWRITE = True` (which atomically replaces obsolete files in one commit after QA passes).",
-                "- **Workflow**: Run `MODE = 'pilot'` (1% = 300k EN + 150k RO) first -> verify 100% 8-Gate PASS -> train diagnostic model & evaluate on **real human typo benchmarks** (GitHub Typo / Aalto 37k / JFLEG / JWTD v2 + official AJIMEE v1/v2 & Anthy + Sumire real mobile keylog) -> switch to `MODE = 'full'` (30M EN + 15M RO).",
-                "- **Recommended Runtime**: Colab **CPU High-RAM** (~0.3 CU/h, 8-12 vCPU). GPU is NOT needed for corpus building.",
+                "- **Workflow**: Default `MODE = 'medium'` (`v1_15m`: 10M EN + 5M RO = 33x Pilot, recommended for 2.3 MB models & single-session Colab builds). Switch to `MODE = 'full'` (`v1`: 30M EN + 15M RO = 100x Pilot) or `MODE = 'pilot'` (1% diagnostic) as needed.",
+                "- **Recommended Runtime**: Colab **CPU High-RAM** (approx. 0.3 CU/h, 8-12 vCPU, approx. 45-75 min for `medium`). GPU is NOT needed for corpus building.",
                 "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` to prevent CU waste.",
             ]
         ),
@@ -65,8 +65,8 @@ import sys
 GITHUB_REPO_URL = "https://github.com/KazumaProject/QwertyTypoModel.git"
 GITHUB_BRANCH = "main"
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
-MODE = "pilot"          # "pilot" (1% QA first) or "full" (45M production)
-PATH_PREFIX = ""        # empty -> auto ("pilot" or "v1")
+MODE = "medium"         # "medium" (10M EN + 5M RO -> "v1_15m"), "full" (30M + 15M -> "v1"), or "pilot"
+PATH_PREFIX = ""        # empty -> auto ("pilot", "v1_15m", or "v1")
 OVERWRITE = False       # set True to atomically replace existing prefix ONLY AFTER 8-Gate QA passes
 WORKERS = max(2, min(8, (os.cpu_count() or 4) - 1))
 BATCH_COMMIT_SIZE = 8
@@ -198,11 +198,14 @@ try:
     clone_repo_secret_safe(GITHUB_REPO_URL, GITHUB_BRANCH, work_dir)
     run_streamed(["git", "rev-parse", "--short", "HEAD"], cwd=str(work_dir))
 
-    # 4. Assert bundled clean lexicon resources exist
+    # 4. Assert bundled clean lexicon resources & build/audit scripts exist
     for rel_req in (
         "resources/scowl_en_70.txt.gz",
         "resources/ja_common_words.txt.gz",
         "resources/sumire_en_manual_words.json",
+        "resources/golden_parity_cases.json",
+        "scripts/build_hf_corpus.py",
+        "scripts/audit_hf_corpus.py",
         "NOTICE",
     ):
         rf = work_dir / rel_req
@@ -227,7 +230,7 @@ try:
     run_streamed(build_cmd, cwd=str(work_dir))
 
     # 7. Full-shard (100%) remote stream-audit back from HF + MANIFEST SHA-256 verification
-    eff_prefix = PATH_PREFIX or ("pilot" if MODE == "pilot" else "v1")
+    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v1_15m", "full": "v1"}.get(MODE, "v1")
     run_streamed(
         [
             sys.executable,
