@@ -212,7 +212,16 @@ class QwertyTypoV4Model(nn.Module):
         if self.pad_id is not None:
             with torch.no_grad():
                 self.char_emb.weight[self.pad_id].zero_()
-        nn.init.normal_(self.pos_emb.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            pos = torch.arange(self.max_len, dtype=torch.float32).unsqueeze(1)
+            div = torch.exp(
+                torch.arange(0, self.d_model, 2, dtype=torch.float32)
+                * (-math.log(10000.0) / self.d_model)
+            )
+            pe = torch.zeros((self.max_len, self.d_model), dtype=torch.float32)
+            pe[:, 0::2] = torch.sin(pos * div)
+            pe[:, 1::2] = torch.cos(pos * div)
+            self.pos_emb.weight.copy_(pe * 0.05)
         for mod in self.modules():
             if isinstance(mod, nn.Linear):
                 nn.init.xavier_uniform_(mod.weight)
@@ -545,13 +554,44 @@ def _mask_disallowed_logits_for_mode(edit_logits: np.ndarray, mode: str) -> np.n
     return masked
 
 
+def resolve_decoder_params(
+    *,
+    mode: str = "en",
+    tau: float = 0.78,
+    max_keep_prob: Optional[float] = None,
+    del_tau: Optional[float] = None,
+    two_axis_max_keep: float = 0.04,
+    two_axis_min_top1: float = 0.38,
+) -> dict[str, float]:
+    """Resolve consistent 2-axis decoder parameters without silently clamping `tau < 0.86`."""
+    eff_tau = float(tau)
+    if max_keep_prob is None:
+        eff_max_keep = min(0.35, max(0.14, round(1.0 - eff_tau + 0.02, 4)))
+    else:
+        eff_max_keep = float(max_keep_prob)
+    if del_tau is None:
+        if mode == "ro":
+            eff_del_tau = max(0.84, min(0.92, round(eff_tau + 0.10, 4)))
+        else:
+            eff_del_tau = max(0.80, min(0.90, round(eff_tau + 0.06, 4)))
+    else:
+        eff_del_tau = float(del_tau)
+    return {
+        "tau": round(eff_tau, 4),
+        "max_keep_prob": round(eff_max_keep, 4),
+        "del_tau": round(eff_del_tau, 4),
+        "two_axis_max_keep": round(float(two_axis_max_keep), 4),
+        "two_axis_min_top1": round(float(two_axis_min_top1), 4),
+    }
+
+
 def decode_qwerty_from_logits(
     src: str,
     edit_logits: np.ndarray,
     *,
     mode: str = "en",
     tau: float = 0.78,
-    max_keep_prob: float = 0.14,
+    max_keep_prob: Optional[float] = None,
     del_tau: Optional[float] = None,
     two_axis_max_keep: float = 0.04,
     two_axis_min_top1: float = 0.38,
@@ -561,8 +601,20 @@ def decode_qwerty_from_logits(
     `edit_logits` has shape `[len(src) + 1, num_tags]`, where index 0 corresponds to
     `<SEP>` (EN) or `<BOS_RO>` (RO) and index `i + 1` corresponds to `src[i]`.
     """
-    if del_tau is None:
-        del_tau = min(0.86, tau + 0.06)
+    dp = resolve_decoder_params(
+        mode=mode,
+        tau=tau,
+        max_keep_prob=max_keep_prob,
+        del_tau=del_tau,
+        two_axis_max_keep=two_axis_max_keep,
+        two_axis_min_top1=two_axis_min_top1,
+    )
+    eff_tau_base = dp["tau"]
+    eff_max_keep = dp["max_keep_prob"]
+    eff_del_tau = dp["del_tau"]
+    eff_two_axis_keep = dp["two_axis_max_keep"]
+    eff_two_axis_top1 = dp["two_axis_min_top1"]
+
     keep_id = TAG_TO_ID[KEEP_TAG]
     seq_len = len(src) + 1
     logits = _mask_disallowed_logits_for_mode(edit_logits[:seq_len], mode)
@@ -586,9 +638,9 @@ def decode_qwerty_from_logits(
 
         top_prob = float(p[top_id])
         keep_prob = float(p[keep_id])
-        eff_tau = del_tau if tag == DELETE_TAG else tau
-        axis1 = (top_prob >= eff_tau) and (keep_prob <= max_keep_prob)
-        axis2 = (keep_prob <= two_axis_max_keep) and (top_prob >= two_axis_min_top1)
+        eff_tau = eff_del_tau if tag == DELETE_TAG else eff_tau_base
+        axis1 = (top_prob >= eff_tau) and (keep_prob <= eff_max_keep)
+        axis2 = (keep_prob <= eff_two_axis_keep) and (top_prob >= eff_two_axis_top1)
         if axis1 or axis2:
             tags[pos] = tag
 
@@ -601,16 +653,14 @@ def decode_qwerty_topk_from_logits(
     *,
     mode: str = "en",
     tau: float = 0.78,
-    max_keep_prob: float = 0.14,
+    max_keep_prob: Optional[float] = None,
     del_tau: Optional[float] = None,
     two_axis_max_keep: float = 0.04,
     two_axis_min_top1: float = 0.38,
     max_k: int = 3,
 ) -> list[str]:
     """Generate up to `max_k` ranked candidate strings (primary + runner-up branches for Layer 2 verification)."""
-    primary = decode_qwerty_from_logits(
-        src,
-        edit_logits,
+    dp = resolve_decoder_params(
         mode=mode,
         tau=tau,
         max_keep_prob=max_keep_prob,
@@ -618,12 +668,26 @@ def decode_qwerty_topk_from_logits(
         two_axis_max_keep=two_axis_max_keep,
         two_axis_min_top1=two_axis_min_top1,
     )
+    eff_tau_base = dp["tau"]
+    eff_max_keep = dp["max_keep_prob"]
+    eff_del_tau = dp["del_tau"]
+    eff_two_axis_keep = dp["two_axis_max_keep"]
+    eff_two_axis_top1 = dp["two_axis_min_top1"]
+
+    primary = decode_qwerty_from_logits(
+        src,
+        edit_logits,
+        mode=mode,
+        tau=eff_tau_base,
+        max_keep_prob=eff_max_keep,
+        del_tau=eff_del_tau,
+        two_axis_max_keep=eff_two_axis_keep,
+        two_axis_min_top1=eff_two_axis_top1,
+    )
     cands: list[str] = [primary]
     if max_k <= 1:
         return cands
 
-    if del_tau is None:
-        del_tau = min(0.86, tau + 0.06)
     keep_id = TAG_TO_ID[KEEP_TAG]
     seq_len = len(src) + 1
     logits = _mask_disallowed_logits_for_mode(edit_logits[:seq_len], mode)
@@ -631,6 +695,7 @@ def decode_qwerty_topk_from_logits(
     exps = np.exp(shifted)
     probs = exps / exps.sum(axis=-1, keepdims=True)
 
+    branch_keep_cap = max(0.25, eff_max_keep + 0.08)
     base_tags = [KEEP_TAG] * seq_len
     branch_options: list[tuple[float, int, str]] = []
     for pos in range(seq_len):
@@ -643,13 +708,13 @@ def decode_qwerty_topk_from_logits(
                 tag == SWAP_NEXT_TAG and (pos == 0 or pos >= len(src))
             ) and not ((tag == DELETE_TAG or tag.startswith("$REPLACE_")) and pos == 0)
             if valid:
-                eff_tau = del_tau if tag == DELETE_TAG else tau
-                if (float(p[top_id]) >= eff_tau and keep_prob <= max_keep_prob) or (
-                    keep_prob <= two_axis_max_keep and float(p[top_id]) >= two_axis_min_top1
+                eff_tau = eff_del_tau if tag == DELETE_TAG else eff_tau_base
+                if (float(p[top_id]) >= eff_tau and keep_prob <= eff_max_keep) or (
+                    keep_prob <= eff_two_axis_keep and float(p[top_id]) >= eff_two_axis_top1
                 ):
                     base_tags[pos] = tag
 
-        if keep_prob > 0.25:
+        if keep_prob > branch_keep_cap:
             continue
         for tid in np.argsort(p)[::-1][:3]:
             tid_i = int(tid)
@@ -690,8 +755,10 @@ def predict_qwerty_batch(
     mode: str,
     device: torch.device,
     tau: float = 0.78,
-    max_keep_prob: float = 0.14,
+    max_keep_prob: Optional[float] = None,
     del_tau: Optional[float] = None,
+    two_axis_max_keep: float = 0.04,
+    two_axis_min_top1: float = 0.38,
     max_passes: int = 2,
     batch_size: int = 256,
     use_bf16: bool = False,
@@ -716,8 +783,9 @@ def predict_qwerty_batch(
             for row_i, (ids, _, _) in enumerate(encoded):
                 inp[row_i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
                 mask[row_i, : len(ids)] = 1
-            inp = inp.to(device, non_blocking=True)
-            mask = mask.to(device, non_blocking=True)
+            # Do NOT use non_blocking=True on unpinned CPU tensors (causes Metal DMA UAF on Apple MPS!)
+            inp = inp.to(device)
+            mask = mask.to(device)
 
             if use_bf16 and device.type in ("cuda", "mps"):
                 with torch.amp.autocast(device.type, dtype=torch.bfloat16):
@@ -736,6 +804,8 @@ def predict_qwerty_batch(
                     tau=tau,
                     max_keep_prob=max_keep_prob,
                     del_tau=del_tau,
+                    two_axis_max_keep=two_axis_max_keep,
+                    two_axis_min_top1=two_axis_min_top1,
                 )
                 if pred != clipped_src:
                     # Preserve unclipped tail if input exceeded max_len
@@ -755,8 +825,10 @@ def predict_qwerty_topk_batch(
     mode: str,
     device: torch.device,
     tau: float = 0.78,
-    max_keep_prob: float = 0.14,
+    max_keep_prob: Optional[float] = None,
     del_tau: Optional[float] = None,
+    two_axis_max_keep: float = 0.04,
+    two_axis_min_top1: float = 0.38,
     max_k: int = 3,
     batch_size: int = 256,
     use_bf16: bool = False,
@@ -775,8 +847,9 @@ def predict_qwerty_topk_batch(
         for row_i, (ids, _, _) in enumerate(encoded):
             inp[row_i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
             mask[row_i, : len(ids)] = 1
-        inp = inp.to(device, non_blocking=True)
-        mask = mask.to(device, non_blocking=True)
+        # Do NOT use non_blocking=True on unpinned CPU tensors (causes Metal DMA UAF on Apple MPS!)
+        inp = inp.to(device)
+        mask = mask.to(device)
 
         if use_bf16 and device.type in ("cuda", "mps"):
             with torch.amp.autocast(device.type, dtype=torch.bfloat16):
@@ -795,6 +868,8 @@ def predict_qwerty_topk_batch(
                 tau=tau,
                 max_keep_prob=max_keep_prob,
                 del_tau=del_tau,
+                two_axis_max_keep=two_axis_max_keep,
+                two_axis_min_top1=two_axis_min_top1,
                 max_k=max_k,
             )
             tail = orig_src[len(clipped_src) :]
@@ -809,6 +884,8 @@ def predict_qwerty_topk_batch(
         tau=tau,
         max_keep_prob=max_keep_prob,
         del_tau=del_tau,
+        two_axis_max_keep=two_axis_max_keep,
+        two_axis_min_top1=two_axis_min_top1,
         max_passes=2,
         batch_size=batch_size,
         use_bf16=use_bf16,
@@ -826,6 +903,12 @@ def verify_ktv4_int8_parity(
     model: QwertyTypoV4Model,
     ktv4_bin_path: Path,
     sample_inputs: Sequence[tuple[str, str, str]],
+    *,
+    tau: float = 0.78,
+    max_keep_prob: Optional[float] = None,
+    del_tau: Optional[float] = None,
+    two_axis_max_keep: float = 0.04,
+    two_axis_min_top1: float = 0.38,
 ) -> dict[str, Any]:
     """Compare FP32 PyTorch logits vs exported `KTV4` INT8 NumPy reference runner."""
     runner = KTV4Int8NumpyRunner(ktv4_bin_path)
@@ -853,8 +936,26 @@ def verify_ktv4_int8_parity(
             top1_agree += agree
             max_abs_diffs.append(float(np.max(np.abs(pt_edit - q_edit))))
 
-            pt_str = decode_qwerty_from_logits(clipped, pt_edit, mode=mode)
-            q_str = decode_qwerty_from_logits(clipped, q_edit, mode=mode)
+            pt_str = decode_qwerty_from_logits(
+                clipped,
+                pt_edit,
+                mode=mode,
+                tau=tau,
+                max_keep_prob=max_keep_prob,
+                del_tau=del_tau,
+                two_axis_max_keep=two_axis_max_keep,
+                two_axis_min_top1=two_axis_min_top1,
+            )
+            q_str = decode_qwerty_from_logits(
+                clipped,
+                q_edit,
+                mode=mode,
+                tau=tau,
+                max_keep_prob=max_keep_prob,
+                del_tau=del_tau,
+                two_axis_max_keep=two_axis_max_keep,
+                two_axis_min_top1=two_axis_min_top1,
+            )
             if pt_str == q_str:
                 exact_str_agree += 1
 

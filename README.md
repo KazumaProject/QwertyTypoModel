@@ -28,7 +28,8 @@ Both dedicated models share the single-source-of-truth `CHAR_VOCAB=48` / `TAG_VO
 - **Zero local SSD pressure & Atomic QA-Before-Publish**: Corpus building streams directly on Colab High-RAM, runs **100% full-corpus 8-Gate QA**, and publishes atomically to `KazumaNaka/sumire-qwerty-typo-corpus-v1` with `MANIFEST.json` SHA-256 checksums.
 - **Strictly Permissive Licenses ONLY (Zero CC-BY-SA / NC / ND)**: SCOWL size-70 + Sumire manual words + `HuggingFaceFW/fineweb` / `fineweb-2` / `OpenAssistant/oasst2` / `llm-jp/oasst2-33k-ja` / `llm-jp/magpie-sft-v1.0` / SudachiDict core.
 - **Real-World & Official Evaluation Gate (Zero Tuning on Held-Out Splits)**:
-  - Model selection & `tau_en` / `tau_ro` sweeps run **strictly on internal `val_en` / `val_ro` ONLY**.
+  - Model selection & joint 2-axis decoder calibration (`decoder_params_en` / `decoder_params_ro`: `tau`, `max_keep_prob`, `del_tau`, `two_axis_max_keep`, `two_axis_min_top1`) run **strictly on internal `val_en` / `val_ro` ONLY**.
+  - **Pilot v2 Upgrades**: Sinusoidal `pos_emb` initialization, dynamic long RO concatenation up to 80 chars, zero doubled-vowel/sokuon bounce deletions on RO, boosted `$APPEND_*` omission & diversified 2-edit pairs, EN contraction apostrophe-drop/stem-prefix protection (3x contraction upsampling), decoupled AdamW weight decay + Model EMA, Apple MPS `non_blocking` UAF fix, and stratified 60-sample `KTV4` INT8 evaluation.
   - English held-out: **Gold EN 300**, **Clean/Prefix Safety**, **JFLEG test**, and **sealed real smartphone EN keystrokes** (`KazumaNaka/sumire-qwerty-typo-clean-v2/real_keystrokes/test_sealed.parquet`).
   - Romaji held-out: **Gold RO 300 (Romaji + Kana equivalence)**, **Clean/Prefix/3-style Safety**, and optional official **AJIMEE v1 / AJIMEE v2 (overall, dev, test) / Anthy**.
 

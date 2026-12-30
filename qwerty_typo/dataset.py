@@ -28,10 +28,15 @@ from .noise import (
     generate_ro_sample,
 )
 from .qa import is_valid_sha256_hex, verify_manifest_entry
-from .resources import load_en_clean_lexicon, load_ja_common_words
-from .romaji import romaji_to_kana
+from .resources import (
+    UNAMBIGUOUS_CONTRACTION_DROPS,
+    load_en_clean_lexicon,
+    load_ja_common_words,
+)
+from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
     CHAR_TO_ID,
+    MAX_RO_INPUT_LEN,
     MAX_SEQ_LEN,
     PAD_TOKEN,
     TAG_TO_ID,
@@ -283,6 +288,8 @@ class DynamicQwertyTrainDataset(Dataset):
         task: str = "unified",
         max_len: int = MAX_SEQ_LEN,
         ro_repeat: int = 2,
+        ro_long_concat_prob: float = 0.10,
+        en_contraction_repeat: int = 3,
         context_dropout_prob: float = 0.35,
         seed: int = 42,
     ):
@@ -293,6 +300,8 @@ class DynamicQwertyTrainDataset(Dataset):
         self.en_rows = data.en_rows if task in ("en", "unified") else []
         self.ro_rows = data.ro_rows if task in ("ro", "unified") else []
         self.ro_repeat = max(1, int(ro_repeat))
+        self.ro_long_concat_prob = max(0.0, min(0.5, float(ro_long_concat_prob)))
+        self.en_contraction_repeat = max(1, int(en_contraction_repeat))
         self.clean_en_vocab = data.clean_en_vocab
         self.en_prefix_set = data.en_prefix_set
         self.ambig_ctx_free_typos = data.ambig_ctx_free_typos
@@ -303,9 +312,27 @@ class DynamicQwertyTrainDataset(Dataset):
         self.seed = seed
         self.epoch = 0
 
-        self._n_en = len(self.en_rows)
+        # Modest upsampling of unambiguous EN contractions (zero external data, leak-guarded!)
+        self._en_indices: list[int] = list(range(len(self.en_rows)))
+        if self.en_rows and self.en_contraction_repeat > 1:
+            extra_c: list[int] = []
+            for i, (_ctx, w, _g) in enumerate(self.en_rows):
+                if "'" in w and w.replace("'", "") in UNAMBIGUOUS_CONTRACTION_DROPS:
+                    extra_c.extend([i] * (self.en_contraction_repeat - 1))
+            self._en_indices.extend(extra_c)
+        self._n_en = len(self._en_indices)
+
         self._n_ro_raw = len(self.ro_rows)
         self._n_ro_eff = self._n_ro_raw * self.ro_repeat
+        self._ro_non_guard_indices: list[int] = [i for i, (_, g) in enumerate(self.ro_rows) if not g]
+        if not self._ro_non_guard_indices and self._n_ro_raw > 0:
+            self._ro_non_guard_indices = list(range(self._n_ro_raw))
+        self._ro_long_stride = (
+            max(2, int(round(1.0 / self.ro_long_concat_prob)))
+            if (self.ro_long_concat_prob > 0.0 and len(self._ro_non_guard_indices) >= 2 and self.max_len >= 56)
+            else 0
+        )
+
         if task == "en" and self._n_en == 0:
             raise ValueError("EN training dataset is empty")
         if task == "ro" and self._n_ro_raw == 0:
@@ -322,19 +349,40 @@ class DynamicQwertyTrainDataset(Dataset):
     def estimated_lengths(self) -> list[int]:
         lens: list[int] = []
         if self.task in ("en", "unified"):
-            for ctx, w, _ in self.en_rows:
+            for src_i in self._en_indices:
+                ctx, w, _ = self.en_rows[src_i]
                 lens.append(min(self.max_len, len(ctx) + len(w) + 2))
         if self.task in ("ro", "unified"):
-            ro_lens = [min(self.max_len, int(len(k) * 1.9) + 1) for k, _ in self.ro_rows]
-            for _ in range(self.ro_repeat):
-                lens.extend(ro_lens)
+            for local_idx in range(self._n_ro_eff):
+                if self._ro_long_stride > 0 and (local_idx % self._ro_long_stride) == 0:
+                    lens.append(min(self.max_len, 74))
+                else:
+                    k, _ = self.ro_rows[local_idx % self._n_ro_raw]
+                    lens.append(min(self.max_len, int(len(k) * 1.9) + 1))
         return lens
+
+    def _build_long_ro_kana(self, seed_kana: str, seed_is_guard: bool, rng: random.Random) -> str:
+        combined = seed_kana if not seed_is_guard else self.ro_rows[rng.choice(self._ro_non_guard_indices)][0]
+        n_pool = len(self._ro_non_guard_indices)
+        for _ in range(6):
+            if len(combined) >= 28:
+                break
+            pick_i = self._ro_non_guard_indices[rng.randrange(n_pool)]
+            extra = self.ro_rows[pick_i][0]
+            cand = combined + extra
+            if len(cand) > 44:
+                continue
+            if len(kana_to_romaji(cand, profile="hepburn")) > MAX_RO_INPUT_LEN - 2:
+                continue
+            combined = cand
+        return combined
 
     def __getitem__(self, idx: int) -> tuple[list[int], list[int]]:
         rng = random.Random(self.seed ^ ((self.epoch + 1) * 1_000_003) ^ (idx * 2_654_435_761))
 
         if self.task == "en" or (self.task == "unified" and idx < self._n_en):
-            left_ctx, word, is_guard = self.en_rows[idx]
+            en_src_idx = self._en_indices[idx]
+            left_ctx, word, is_guard = self.en_rows[en_src_idx]
             samples = generate_en_sample(
                 word=word,
                 left_ctx=left_ctx,
@@ -347,7 +395,7 @@ class DynamicQwertyTrainDataset(Dataset):
                 ambig_ctx_free_typos=self.ambig_ctx_free_typos,
             )
             if not samples:
-                fb_ctx, fb_word, fb_guard = self.en_rows[(idx + 1) % self._n_en]
+                fb_ctx, fb_word, fb_guard = self.en_rows[(en_src_idx + 1) % len(self.en_rows)]
                 samples = generate_en_sample(
                     word=fb_word,
                     left_ctx=fb_ctx,
@@ -371,16 +419,31 @@ class DynamicQwertyTrainDataset(Dataset):
             labels = ([-100] * edit_off) + tag_ids
             return ids, labels
 
-        ro_idx = (idx - self._n_en) % self._n_ro_raw
+        local_idx = idx - self._n_en
+        ro_idx = local_idx % self._n_ro_raw
         kana, is_guard = self.ro_rows[ro_idx]
-        samples = generate_ro_sample(
-            kana=kana,
-            rng=rng,
-            high_freq_kana_words=self.high_freq_kana,
-            ja_valid_words=self.ja_valid_words,
-            is_guard=is_guard,
-            leak_guard=self.leak_guard,
-        )
+        is_long_slot = self._ro_long_stride > 0 and (local_idx % self._ro_long_stride) == 0
+        samples: list[Any] = []
+        if is_long_slot:
+            combined_kana = self._build_long_ro_kana(kana, is_guard, rng)
+            if len(combined_kana) > len(kana):
+                samples = generate_ro_sample(
+                    kana=combined_kana,
+                    rng=rng,
+                    high_freq_kana_words=self.high_freq_kana,
+                    ja_valid_words=self.ja_valid_words,
+                    is_guard=False,
+                    leak_guard=self.leak_guard,
+                )
+        if not samples:
+            samples = generate_ro_sample(
+                kana=kana,
+                rng=rng,
+                high_freq_kana_words=self.high_freq_kana,
+                ja_valid_words=self.ja_valid_words,
+                is_guard=is_guard,
+                leak_guard=self.leak_guard,
+            )
         if not samples:
             # Fallback to another non-leaked row in the same dataset (never emit a leaked/empty sample)
             fallback_kana, fallback_guard = self.ro_rows[(ro_idx + 1) % self._n_ro_raw]
@@ -544,5 +607,45 @@ def build_deterministic_val_cases(
                     "kana": romaji_to_kana(final_tgt),
                 }
             )
+        # Add deterministic long-concatenated RO validation cases (pos 55..78) with ZERO peek at AJIMEE/Anthy
+        ng_kanas = [str(r["kana"]) for r in data.val_ro_rows if not bool(r.get("is_guard", False))]
+        if len(ng_kanas) >= 20:
+            n_long = min(200, len(data.val_ro_rows) // 6)
+            for _ in range(n_long):
+                combined = ng_kanas[rng.randrange(len(ng_kanas))]
+                for _j in range(6):
+                    if len(combined) >= 28:
+                        break
+                    cand = combined + ng_kanas[rng.randrange(len(ng_kanas))]
+                    if len(cand) > 42:
+                        continue
+                    if len(kana_to_romaji(cand, profile="hepburn")) > MAX_RO_INPUT_LEN - 2:
+                        continue
+                    combined = cand
+                if len(combined) < 26:
+                    continue
+                samples = generate_ro_sample(
+                    kana=combined,
+                    rng=rng,
+                    high_freq_kana_words=data.high_freq_kana,
+                    ja_valid_words=data.ja_valid_words,
+                    is_guard=False,
+                    leak_guard=gold_only_guard,
+                )
+                if not samples:
+                    continue
+                first = samples[0]
+                final_tgt = samples[-1].tgt
+                assert apply_qwerty_tags(first.src, first.tags) == first.tgt
+                val_ro_cases.append(
+                    {
+                        "mode": "ro",
+                        "category": f"long_{first.category.replace('_pass', '')}",
+                        "left_ctx": "",
+                        "src": first.src,
+                        "tgt": final_tgt,
+                        "kana": romaji_to_kana(final_tgt),
+                    }
+                )
 
     return val_en_cases, val_ro_cases

@@ -41,7 +41,7 @@ from qwerty_typo.evaluator import (
     strip_error_examples,
 )
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
-from qwerty_typo.model import KTV4Int8NumpyRunner, QwertyTypoV4Model
+from qwerty_typo.model import KTV4Int8NumpyRunner, QwertyTypoV4Model, resolve_decoder_params
 from qwerty_typo.resources import load_en_clean_lexicon
 from qwerty_typo.vocab import BOS_EN_TOKEN, CHAR_TO_ID, MAX_SEQ_LEN_RO, VALID_TASKS
 
@@ -76,6 +76,7 @@ def main() -> None:
     p.add_argument("--tau-en", type=float, default=0.0, help="<=0 uses tau_en from eval_report.json or 0.80")
     p.add_argument("--tau-ro", type=float, default=0.0, help="<=0 uses tau_ro from eval_report.json or 0.80")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    p.add_argument("--no-bf16", action="store_true", help="Disable CUDA BF16 autocast")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--skip-jfleg", action="store_true")
     p.add_argument("--skip-real-phone-en", action="store_true")
@@ -92,8 +93,23 @@ def main() -> None:
         ktv4_path = args.ktv4_bin
         tau_en = args.tau_en
         tau_ro = args.tau_ro
+        dp_en_loaded: dict[str, Any] | None = None
+        dp_ro_loaded: dict[str, Any] | None = None
         task = args.task
         hf_token = os.environ.get("HF_TOKEN", "").strip() or None
+
+        def _ingest_meta(meta: dict[str, Any]) -> None:
+            nonlocal task, tau_en, tau_ro, dp_en_loaded, dp_ro_loaded
+            if task == "auto" and meta.get("task") in VALID_TASKS:
+                task = str(meta["task"])
+            if isinstance(meta.get("decoder_params_en"), dict):
+                dp_en_loaded = dict(meta["decoder_params_en"])
+            if isinstance(meta.get("decoder_params_ro"), dict):
+                dp_ro_loaded = dict(meta["decoder_params_ro"])
+            if tau_en <= 0 and meta.get("tau_en") is not None:
+                tau_en = float(meta["tau_en"])
+            if tau_ro <= 0 and meta.get("tau_ro") is not None:
+                tau_ro = float(meta["tau_ro"])
 
         if args.hf_model_repo and pt_path is None and ktv4_path is None:
             from huggingface_hub import hf_hub_download
@@ -103,24 +119,24 @@ def main() -> None:
             pt_path = Path(
                 hf_hub_download(args.hf_model_repo, repo_type="model", filename=f"{prefix_slash}best_model.pt", local_dir=str(tmp_dir), token=hf_token)
             )
-            try:
-                rep_p = Path(
-                    hf_hub_download(args.hf_model_repo, repo_type="model", filename=f"{prefix_slash}eval_report.json", local_dir=str(tmp_dir), token=hf_token)
-                )
-                prev_rep = json.loads(rep_p.read_text(encoding="utf-8"))
-                if task == "auto" and prev_rep.get("task") in VALID_TASKS:
-                    task = str(prev_rep["task"])
-                if tau_en <= 0 and prev_rep.get("tau_en") is not None:
-                    tau_en = float(prev_rep["tau_en"])
-                if tau_ro <= 0 and prev_rep.get("tau_ro") is not None:
-                    tau_ro = float(prev_rep["tau_ro"])
-            except Exception:
-                pass
-
-        if tau_en <= 0:
-            tau_en = 0.80
-        if tau_ro <= 0:
-            tau_ro = 0.80
+            for meta_fn in ("eval_report.json", "config.json"):
+                try:
+                    mp = Path(
+                        hf_hub_download(args.hf_model_repo, repo_type="model", filename=f"{prefix_slash}{meta_fn}", local_dir=str(tmp_dir), token=hf_token)
+                    )
+                    _ingest_meta(json.loads(mp.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+        else:
+            ref_path = pt_path if pt_path is not None else ktv4_path
+            if ref_path is not None:
+                for meta_fn in ("eval_report.json", "config.json"):
+                    mp = ref_path.parent / meta_fn
+                    if mp.is_file():
+                        try:
+                            _ingest_meta(json.loads(mp.read_text(encoding="utf-8")))
+                        except Exception:
+                            pass
 
         if pt_path is None and ktv4_path is None:
             raise RuntimeError("Provide one of --pt, --ktv4-bin, or --hf-model-repo")
@@ -129,14 +145,14 @@ def main() -> None:
             device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
         else:
             device = torch.device(args.device)
-        use_bf16 = device.type in ("cuda", "mps")
+        # Keep FP32 on MPS/CPU for 0.0000 logit drift parity against CPU reference; BF16 on CUDA.
+        use_bf16 = (device.type == "cuda") and (not args.no_bf16)
 
         model = None
         runner = None
         if pt_path is not None:
             model, cfg = _load_model_from_pt(pt_path, device)
-            if task == "auto":
-                task = str(cfg.get("task", "unified"))
+            _ingest_meta(cfg)
             backend = f"pytorch:{device.type} (bf16={use_bf16}, task={task}, params={cfg['num_params']:,})"
         else:
             assert ktv4_path is not None
@@ -150,23 +166,73 @@ def main() -> None:
                     task = "unified"
             backend = f"ktv4_int8:{ktv4_path.name} (task={task}, bos_id={runner.bos_id}, max_len={runner.max_len})"
 
+        def _build_dp(mode: str, loaded: dict[str, Any] | None, override_tau: float) -> dict[str, float]:
+            if override_tau > 0:
+                if loaded is not None and abs(float(loaded.get("tau", -1.0)) - override_tau) < 1e-6:
+                    return resolve_decoder_params(
+                        mode=mode,
+                        tau=float(loaded["tau"]),
+                        max_keep_prob=float(loaded["max_keep_prob"]) if loaded.get("max_keep_prob") is not None else None,
+                        del_tau=float(loaded["del_tau"]) if loaded.get("del_tau") is not None else None,
+                        two_axis_max_keep=float(loaded.get("two_axis_max_keep", 0.04)),
+                        two_axis_min_top1=float(loaded.get("two_axis_min_top1", 0.38)),
+                    )
+                return resolve_decoder_params(mode=mode, tau=override_tau)
+            if loaded is not None and loaded.get("tau") is not None:
+                return resolve_decoder_params(
+                    mode=mode,
+                    tau=float(loaded["tau"]),
+                    max_keep_prob=float(loaded["max_keep_prob"]) if loaded.get("max_keep_prob") is not None else None,
+                    del_tau=float(loaded["del_tau"]) if loaded.get("del_tau") is not None else None,
+                    two_axis_max_keep=float(loaded.get("two_axis_max_keep", 0.04)),
+                    two_axis_min_top1=float(loaded.get("two_axis_min_top1", 0.38)),
+                )
+            return resolve_decoder_params(mode=mode, tau=0.80)
+
+        dp_en = _build_dp("en", dp_en_loaded, tau_en)
+        dp_ro = _build_dp("ro", dp_ro_loaded, tau_ro)
+        tau_en = dp_en["tau"]
+        tau_ro = dp_ro["tau"]
+
         need_en = task in ("en", "unified")
         need_ro = task in ("ro", "unified")
 
         def _eval(cases: list[dict[str, Any]], mode: str, compute_top3: bool = True) -> dict[str, Any]:
-            tau = tau_en if mode == "en" else tau_ro
+            dp = dp_en if mode == "en" else dp_ro
             if model is not None:
                 return evaluate_cases_pytorch(
-                    model, cases, mode=mode, device=device, tau=tau, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=compute_top3
+                    model,
+                    cases,
+                    mode=mode,
+                    device=device,
+                    tau=dp["tau"],
+                    max_keep_prob=dp["max_keep_prob"],
+                    del_tau=dp["del_tau"],
+                    two_axis_max_keep=dp["two_axis_max_keep"],
+                    two_axis_min_top1=dp["two_axis_min_top1"],
+                    batch_size=args.batch_size,
+                    use_bf16=use_bf16,
+                    compute_top3=compute_top3,
                 )
             assert runner is not None
-            return evaluate_cases_ktv4_int8(runner, cases, mode=mode, tau=tau)
+            return evaluate_cases_ktv4_int8(
+                runner,
+                cases,
+                mode=mode,
+                tau=dp["tau"],
+                max_keep_prob=dp["max_keep_prob"],
+                del_tau=dp["del_tau"],
+                two_axis_max_keep=dp["two_axis_max_keep"],
+                two_axis_min_top1=dp["two_axis_min_top1"],
+            )
 
         report: dict[str, Any] = {
             "task": task,
             "backend": backend,
             "tau_en": tau_en if need_en else None,
             "tau_ro": tau_ro if need_ro else None,
+            "decoder_params_en": dp_en if need_en else None,
+            "decoder_params_ro": dp_ro if need_ro else None,
         }
 
         if need_en:

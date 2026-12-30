@@ -30,10 +30,13 @@ from .model import (
     decode_qwerty_from_logits,
     predict_qwerty_batch,
     predict_qwerty_topk_batch,
+    resolve_decoder_params,
     safe_encode_input,
 )
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
+    CHAR_TO_ID,
+    PAD_TOKEN,
     VALID_TASKS,
     decompose_to_passes,
     is_valid_en_word,
@@ -212,6 +215,194 @@ def strip_error_examples(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in metrics.items() if k not in ("top_fp_examples", "top_fn_examples")}
 
 
+@torch.no_grad()
+def _collect_pass1_edit_logits(
+    model: QwertyTypoV4Model,
+    cases: Sequence[dict[str, Any]],
+    *,
+    mode: str,
+    device: torch.device,
+    batch_size: int = 256,
+    use_bf16: bool = False,
+) -> list[tuple[str, Any]]:
+    """Run one batched Pass-1 forward pass to cache `(clipped_src, edit_logits_fp32)` for fast Val sweeps."""
+    model.eval()
+    pad_id = CHAR_TO_ID[PAD_TOKEN]
+    cached: list[tuple[str, Any]] = []
+    for start in range(0, len(cases), batch_size):
+        chunk = cases[start : start + batch_size]
+        encoded = [
+            safe_encode_input(mode, str(c.get("left_ctx") or ""), str(c["src"]), max_len=model.max_len)
+            for c in chunk
+        ]
+        max_t = max(len(ids) for ids, _, _ in encoded)
+        inp = torch.full((len(chunk), max_t), pad_id, dtype=torch.long)
+        mask = torch.zeros((len(chunk), max_t), dtype=torch.long)
+        for row_i, (ids, _, _) in enumerate(encoded):
+            inp[row_i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
+            mask[row_i, : len(ids)] = 1
+        inp = inp.to(device)
+        mask = mask.to(device)
+        if use_bf16 and device.type in ("cuda", "mps"):
+            with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+                logits = model(inp, mask)
+        else:
+            logits = model(inp, mask)
+        logits_np = logits.float().cpu().numpy()
+        for row_i, rec in enumerate(chunk):
+            _, edit_off, clipped_src = encoded[row_i]
+            orig_src = str(rec["src"])
+            tail = orig_src[len(clipped_src) :]
+            el = logits_np[row_i, edit_off : edit_off + len(clipped_src) + 1].copy()
+            cached.append((clipped_src, (el, tail)))
+    return cached
+
+
+def sweep_decoder_params_on_val(
+    model: QwertyTypoV4Model,
+    val_cases: Sequence[dict[str, Any]],
+    *,
+    mode: str,
+    device: torch.device,
+    taus: Sequence[float] = (0.65, 0.70, 0.75, 0.78, 0.80, 0.85, 0.90),
+    min_clean_acc: Optional[float] = None,
+    batch_size: int = 256,
+    use_bf16: bool = False,
+) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
+    """Jointly calibrate `(tau, max_keep_prob, del_tau, two_axis_max_keep, two_axis_min_top1)`
+    STRICTLY on internal `val` cases ONLY (NEVER on Gold or official benchmarks!).
+
+    Runs one fast Pass-1 logit cache across the full grid, then re-evaluates the top 4 distinct
+    candidates plus the baseline `tau=0.80` coupled config with full 2-pass decoding.
+    """
+    is_ro = mode == "ro"
+    eff_min_clean = (0.992 if is_ro else 0.994) if min_clean_acc is None else float(min_clean_acc)
+    cached = _collect_pass1_edit_logits(
+        model, val_cases, mode=mode, device=device, batch_size=batch_size, use_bf16=use_bf16
+    )
+
+    grid: list[dict[str, float]] = []
+    for tau in taus:
+        coupled_mkp = min(0.32, max(0.16, round(1.0 - tau + 0.02, 2)))
+        tight_mkp = min(0.20, max(0.12, round(1.0 - tau - 0.06, 2)))
+        del_tau = max(0.84, min(0.92, round(tau + 0.10, 2))) if is_ro else max(0.80, min(0.90, round(tau + 0.06, 2)))
+        for mkp in dict.fromkeys((coupled_mkp, tight_mkp)):
+            for ta_keep, ta_top1 in ((0.02, 0.30), (0.03, 0.36), (0.04, 0.42)):
+                grid.append(
+                    resolve_decoder_params(
+                        mode=mode,
+                        tau=tau,
+                        max_keep_prob=mkp,
+                        del_tau=del_tau,
+                        two_axis_max_keep=ta_keep,
+                        two_axis_min_top1=ta_top1,
+                    )
+                )
+
+    ranked_safe: list[tuple[float, float, dict[str, float]]] = []
+    ranked_fallback: list[tuple[float, float, dict[str, float]]] = []
+    pass1_tau_curve: dict[str, dict[str, Any]] = {}
+    for dp in grid:
+        preds = [
+            decode_qwerty_from_logits(
+                clipped,
+                el,
+                mode=mode,
+                tau=dp["tau"],
+                max_keep_prob=dp["max_keep_prob"],
+                del_tau=dp["del_tau"],
+                two_axis_max_keep=dp["two_axis_max_keep"],
+                two_axis_min_top1=dp["two_axis_min_top1"],
+            )
+            + tail
+            for clipped, (el, tail) in cached
+        ]
+        m = compute_typo_metrics(val_cases, preds, is_romaji=is_ro, max_error_examples=0)
+        clean_metric = m["kana_metrics"]["kana_clean_acc"] if is_ro else m["clean_acc"]
+        f05_metric = m["kana_metrics"]["kana_f05"] if is_ro else m["f05"]
+        if clean_metric >= eff_min_clean:
+            ranked_safe.append((f05_metric, clean_metric, dp))
+        ranked_fallback.append((0.65 * f05_metric + 0.35 * clean_metric, clean_metric, dp))
+        coupled_ref = min(0.32, max(0.16, round(1.0 - dp["tau"] + 0.02, 2)))
+        if dp["max_keep_prob"] == coupled_ref and dp["two_axis_max_keep"] == 0.03:
+            pass1_tau_curve[f"{dp['tau']:.2f}"] = strip_error_examples(m)
+
+    del cached
+
+    ranked_safe.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    ranked_fallback.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    pool = ranked_safe if ranked_safe else ranked_fallback
+
+    finalists: list[dict[str, float]] = []
+    seen_keys: set[tuple[float, ...]] = set()
+    for _s, _c, dp in pool:
+        key = (dp["tau"], dp["max_keep_prob"], dp["del_tau"], dp["two_axis_max_keep"], dp["two_axis_min_top1"])
+        if key not in seen_keys:
+            seen_keys.add(key)
+            finalists.append(dp)
+        if len(finalists) >= 4:
+            break
+
+    baseline_dp = resolve_decoder_params(
+        mode=mode,
+        tau=0.80,
+        max_keep_prob=min(0.32, max(0.16, round(1.0 - 0.80 + 0.02, 2))),
+        two_axis_max_keep=0.03,
+        two_axis_min_top1=0.36,
+    )
+    bkey = (baseline_dp["tau"], baseline_dp["max_keep_prob"], baseline_dp["del_tau"], baseline_dp["two_axis_max_keep"], baseline_dp["two_axis_min_top1"])
+    if bkey not in seen_keys:
+        finalists.append(baseline_dp)
+
+    items = [(str(c.get("left_ctx") or ""), str(c["src"])) for c in val_cases]
+    best_dp = baseline_dp
+    best_safe_f05 = -1.0
+    fallback_dp = baseline_dp
+    fallback_score = -1.0
+    sweep_summary: dict[str, dict[str, Any]] = {}
+
+    for idx, dp in enumerate(finalists):
+        preds = predict_qwerty_batch(
+            model,
+            items,
+            mode=mode,
+            device=device,
+            tau=dp["tau"],
+            max_keep_prob=dp["max_keep_prob"],
+            del_tau=dp["del_tau"],
+            two_axis_max_keep=dp["two_axis_max_keep"],
+            two_axis_min_top1=dp["two_axis_min_top1"],
+            max_passes=2,
+            batch_size=batch_size,
+            use_bf16=use_bf16,
+        )
+        m = compute_typo_metrics(val_cases, preds, is_romaji=is_ro, max_error_examples=0)
+        label = (
+            f"2pass_{idx}_tau{dp['tau']:.2f}_mkp{dp['max_keep_prob']:.2f}_del{dp['del_tau']:.2f}"
+            f"_ta{dp['two_axis_max_keep']:.2f}_{dp['two_axis_min_top1']:.2f}"
+        )
+        rec = strip_error_examples(m)
+        rec["decoder_params"] = dp
+        sweep_summary[label] = rec
+
+        clean_metric = m["kana_metrics"]["kana_clean_acc"] if is_ro else m["clean_acc"]
+        f05_metric = m["kana_metrics"]["kana_f05"] if is_ro else m["f05"]
+        if clean_metric >= eff_min_clean and f05_metric > best_safe_f05:
+            best_safe_f05 = f05_metric
+            best_dp = dp
+        combined = 0.65 * f05_metric + 0.35 * clean_metric
+        if combined > fallback_score:
+            fallback_score = combined
+            fallback_dp = dp
+
+    if best_safe_f05 < 0.0:
+        best_dp = fallback_dp
+
+    for k, v in pass1_tau_curve.items():
+        sweep_summary[f"pass1_tau_{k}"] = v
+    return best_dp, sweep_summary
+
+
 def sweep_tau_on_val(
     model: QwertyTypoV4Model,
     val_cases: Sequence[dict[str, Any]],
@@ -219,13 +410,14 @@ def sweep_tau_on_val(
     mode: str,
     device: torch.device,
     taus: Sequence[float] = (0.65, 0.70, 0.75, 0.78, 0.80, 0.85, 0.90),
-    min_clean_acc: float = 0.985,
+    min_clean_acc: Optional[float] = None,
     batch_size: int = 256,
     use_bf16: bool = False,
 ) -> tuple[float, dict[str, dict[str, Any]]]:
-    """Calibrate `tau` STRICTLY on internal `val` cases (NEVER on Gold or official benchmarks!)."""
+    """Calibrate `tau` (with coupled `max_keep_prob` and safe `del_tau`) STRICTLY on internal `val` cases."""
     items = [(str(c.get("left_ctx") or ""), str(c["src"])) for c in val_cases]
     is_ro = mode == "ro"
+    eff_min_clean = (0.992 if is_ro else 0.994) if min_clean_acc is None else float(min_clean_acc)
     sweep: dict[str, dict[str, Any]] = {}
 
     best_tau = 0.80
@@ -234,12 +426,17 @@ def sweep_tau_on_val(
     fallback_score = -1.0
 
     for tau in taus:
+        dp = resolve_decoder_params(mode=mode, tau=tau)
         preds = predict_qwerty_batch(
             model,
             items,
             mode=mode,
             device=device,
-            tau=tau,
+            tau=dp["tau"],
+            max_keep_prob=dp["max_keep_prob"],
+            del_tau=dp["del_tau"],
+            two_axis_max_keep=dp["two_axis_max_keep"],
+            two_axis_min_top1=dp["two_axis_min_top1"],
             max_passes=2,
             batch_size=batch_size,
             use_bf16=use_bf16,
@@ -248,7 +445,7 @@ def sweep_tau_on_val(
         sweep[f"{tau:.2f}"] = strip_error_examples(m)
         clean_metric = m["kana_metrics"]["kana_clean_acc"] if is_ro else m["clean_acc"]
         f05_metric = m["kana_metrics"]["kana_f05"] if is_ro else m["f05"]
-        if clean_metric >= min_clean_acc and f05_metric > best_safe_f05:
+        if clean_metric >= eff_min_clean and f05_metric > best_safe_f05:
             best_safe_f05 = f05_metric
             best_tau = tau
         combined = 0.65 * f05_metric + 0.35 * clean_metric
@@ -268,6 +465,10 @@ def evaluate_cases_pytorch(
     mode: str,
     device: torch.device,
     tau: float,
+    max_keep_prob: Optional[float] = None,
+    del_tau: Optional[float] = None,
+    two_axis_max_keep: float = 0.04,
+    two_axis_min_top1: float = 0.38,
     batch_size: int = 256,
     use_bf16: bool = False,
     compute_top3: bool = True,
@@ -279,6 +480,10 @@ def evaluate_cases_pytorch(
         mode=mode,
         device=device,
         tau=tau,
+        max_keep_prob=max_keep_prob,
+        del_tau=del_tau,
+        two_axis_max_keep=two_axis_max_keep,
+        two_axis_min_top1=two_axis_min_top1,
         max_passes=2,
         batch_size=batch_size,
         use_bf16=use_bf16,
@@ -290,6 +495,10 @@ def evaluate_cases_pytorch(
             mode=mode,
             device=device,
             tau=tau,
+            max_keep_prob=max_keep_prob,
+            del_tau=del_tau,
+            two_axis_max_keep=two_axis_max_keep,
+            two_axis_min_top1=two_axis_min_top1,
             max_k=3,
             batch_size=batch_size,
             use_bf16=use_bf16,
@@ -306,6 +515,10 @@ def evaluate_cases_ktv4_int8(
     *,
     mode: str,
     tau: float,
+    max_keep_prob: Optional[float] = None,
+    del_tau: Optional[float] = None,
+    two_axis_max_keep: float = 0.04,
+    two_axis_min_top1: float = 0.38,
     max_passes: int = 2,
 ) -> dict[str, Any]:
     """Evaluate exported `KTV4` INT8 binary directly using the NumPy NEON-reference runner."""
@@ -317,7 +530,16 @@ def evaluate_cases_ktv4_int8(
             ids, edit_off, clipped = safe_encode_input(mode, ctx, cur, max_len=runner.max_len)
             logits = runner.infer(ids)
             edit_logits = logits[edit_off : edit_off + len(clipped) + 1]
-            nxt = decode_qwerty_from_logits(clipped, edit_logits, mode=mode, tau=tau)
+            nxt = decode_qwerty_from_logits(
+                clipped,
+                edit_logits,
+                mode=mode,
+                tau=tau,
+                max_keep_prob=max_keep_prob,
+                del_tau=del_tau,
+                two_axis_max_keep=two_axis_max_keep,
+                two_axis_min_top1=two_axis_min_top1,
+            )
             if nxt == clipped:
                 break
             cur = nxt + cur[len(clipped) :]

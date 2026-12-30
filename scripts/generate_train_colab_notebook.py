@@ -49,20 +49,21 @@ class NotebookSpec:
 SPECS: tuple[NotebookSpec, ...] = (
     NotebookSpec(
         filename="train_sumire_qwerty_en_colab.ipynb",
-        title="# Sumire QWERTY English-Only Typo Model Trainer (`KTV4` INT8, ~2.28 MB)",
+        title="# Sumire QWERTY English-Only Typo Model Trainer (`KTV4` INT8, approx. 2.28 MB)",
         summary_lines=(
-            "- **Architecture**: English-only 5-layer Pre-LN Transformer Encoder (`en_v4_2mb`: `d=192, H=6, d_ff=768, max_len=56, bos_id=3`, ~2.26M params, **~2.28 MB `KTV4` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` SDOT NEON kernel).",
+            "- **Architecture**: English-only 5-layer Pre-LN Transformer Encoder (`en_v4_2mb`: `d=192, H=6, d_ff=768, max_len=56, bos_id=3`, approx. 2.26M params, **approx. 2.28 MB `KTV4` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` SDOT NEON kernel).",
+            "- **Pilot v2 Upgrades**: Sinusoidal `pos_emb` init, boosted `$APPEND_*` omission + contraction apostrophe-drop/stem-prefix protection (3x contraction upsampling), diversified 2-edit multi-error pairs, decoupled AdamW weight decay + EMA, Val-only joint decoder calibration (`decoder_params_en`), and stratified 60-sample INT8 evaluation.",
             "- **Input Format**: `[<BOS_EN>, *left_ctx(<=16), <SEP>, *active_word(<=32)]`.",
             "- **Data**: Loads verified `en_train/` + `eval/` shards only (`MANIFEST.json` SHA-256 checked) from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
-            "- **Zero-Leak Evaluation**: Checkpoint selection & `tau_en` sweep run **strictly on internal `val_en` ONLY**. Evaluates zero-shot on **Gold EN 300**, **Clean/Prefix Safety**, **JFLEG Real Human English Typos**, and **sealed real smartphone EN keystrokes (`KazumaNaka/sumire-qwerty-typo-clean-v2`)**.",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & joint decoder calibration run **strictly on internal `val_en` ONLY**. Evaluates zero-shot on **Gold EN 300**, **Clean/Prefix Safety**, **JFLEG Real Human English Typos**, and **sealed real smartphone EN keystrokes (`KazumaNaka/sumire-qwerty-typo-clean-v2`)**.",
             "- **Cross-Session Resume**: Saves `last_checkpoint.pt` / `best_model.pt` / `model_qwerty_en_v4_int8.bin` atomically to Google Drive (`MyDrive/sumire-qwerty-typo-runs/en/<RUN_ID>`) after every epoch and publishes verified artifacts to HF Private Model Repo.",
-            "- **Recommended Runtime**: Colab **L4 GPU** (Pilot ~6-10 min) or **A100 GPU** (Pilot ~3-5 min). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
+            "- **Recommended Runtime**: Colab **L4 GPU** (Pilot approx. 6-10 min) or **A100 GPU** (Pilot approx. 4-6 min). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
         ),
         task="en",
         preset="en_v4_2mb",
         hf_model_repo="KazumaNaka/sumire-qwerty-en-typo-v1",
-        run_id="en_pilot_v1",
-        epochs=12,
+        run_id="en_pilot_v2",
+        epochs=16,
         batch_size=512,
         lr="1e-3",
         drive_subdir="en",
@@ -70,20 +71,21 @@ SPECS: tuple[NotebookSpec, ...] = (
     ),
     NotebookSpec(
         filename="train_sumire_qwerty_ro_colab.ipynb",
-        title="# Sumire QWERTY Romaji-Only Typo Model Trainer (`KTV4` INT8, ~2.30 MB)",
+        title="# Sumire QWERTY Romaji-Only Typo Model Trainer (`KTV4` INT8, approx. 2.30 MB)",
         summary_lines=(
-            "- **Architecture**: Romaji-only 5-layer Pre-LN Transformer Encoder (`ro_v4_2mb`: `d=192, H=6, d_ff=768, max_len=84, bos_id=2`, ~2.26M params, **~2.30 MB `KTV4` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` SDOT NEON kernel).",
+            "- **Architecture**: Romaji-only 5-layer Pre-LN Transformer Encoder (`ro_v4_2mb`: `d=192, H=6, d_ff=768, max_len=84, bos_id=2`, approx. 2.26M params, **approx. 2.30 MB `KTV4` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` SDOT NEON kernel).",
+            "- **Pilot v2 Upgrades**: Sinusoidal `pos_emb` init + dynamic long RO concatenation up to 80 chars (fixes `pos_emb[64..83]` extrapolation), zero doubled-vowel/sokuon bounce deletions + safer `del_tau >= 0.84`, boosted `$APPEND_*` omission + diversified 2-edit pairs, decoupled AdamW weight decay + EMA, Val-only joint decoder calibration (`decoder_params_ro`), and stratified 60-sample INT8 evaluation.",
             "- **Input Format**: `[<BOS_RO>, *raw_romaji(<=80)]` with decoder-level ban on apostrophe tags (`$REPLACE_'`, `$APPEND_'`).",
             "- **Data**: Loads verified `ro_train/` + `eval/` shards only (`MANIFEST.json` SHA-256 checked) from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
-            "- **Zero-Leak Evaluation**: Checkpoint selection & `tau_ro` sweep run **strictly on internal `val_ro` ONLY**. Evaluates zero-shot on **Gold RO 300 (Romaji + Kana equivalence)**, **Clean/Prefix/3-style Safety**, and optional Drive-mounted official **AJIMEE v1 / AJIMEE v2 (overall, dev, test) / Anthy** benchmarks.",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & joint decoder calibration run **strictly on internal `val_ro` ONLY**. Evaluates zero-shot on **Gold RO 300 (Romaji + Kana equivalence)**, **Clean/Prefix/3-style Safety**, and optional Drive-mounted official **AJIMEE v1 / AJIMEE v2 (overall, dev, test) / Anthy** benchmarks.",
             "- **Cross-Session Resume**: Saves `last_checkpoint.pt` / `best_model.pt` / `model_qwerty_ro_v4_int8.bin` atomically to Google Drive (`MyDrive/sumire-qwerty-typo-runs/ro/<RUN_ID>`) after every epoch and publishes verified artifacts to HF Private Model Repo.",
-            "- **Recommended Runtime**: Colab **L4 GPU** (Pilot ~6-10 min) or **A100 GPU** (Pilot ~3-5 min). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
+            "- **Recommended Runtime**: Colab **L4 GPU** (Pilot approx. 7-11 min) or **A100 GPU** (Pilot approx. 4-7 min). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
         ),
         task="ro",
         preset="ro_v4_2mb",
         hf_model_repo="KazumaNaka/sumire-qwerty-ro-typo-v1",
-        run_id="ro_pilot_v1",
-        epochs=16,
+        run_id="ro_pilot_v2",
+        epochs=24,
         batch_size=512,
         lr="1e-3",
         drive_subdir="ro",
@@ -93,16 +95,16 @@ SPECS: tuple[NotebookSpec, ...] = (
         filename="train_sumire_qwerty_model_colab.ipynb",
         title="# Sumire QWERTY Typo Model Trainer — Switchable (`en` / `ro` / `unified`, `KTV4` INT8)",
         summary_lines=(
-            "- **Note**: For dedicated runs, prefer [`train_sumire_qwerty_en_colab.ipynb`](./train_sumire_qwerty_en_colab.ipynb) (`~2.28 MB` English-only) or [`train_sumire_qwerty_ro_colab.ipynb`](./train_sumire_qwerty_ro_colab.ipynb) (`~2.30 MB` Romaji-only). This notebook supports switching `TASK` between `\"en\"`, `\"ro\"`, and `\"unified\"` (legacy 4.79 MB baseline).",
+            "- **Note**: For dedicated runs, prefer [`train_sumire_qwerty_en_colab.ipynb`](./train_sumire_qwerty_en_colab.ipynb) (approx. 2.28 MB English-only) or [`train_sumire_qwerty_ro_colab.ipynb`](./train_sumire_qwerty_ro_colab.ipynb) (approx. 2.30 MB Romaji-only). This notebook supports switching `TASK` between `\"en\"`, `\"ro\"`, and `\"unified\"` (legacy 4.79 MB baseline).",
             "- **Data**: Streams verified `MANIFEST.json` SHA-256 shards directly from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`pilot` or `v1`) with Round-12 dynamic noise + input-level `EvalLeakGuard`.",
-            "- **Zero-Leak Evaluation**: Checkpoint selection & threshold sweeps run **strictly on internal `val_en` / `val_ro` ONLY**. Evaluates zero-shot on Gold 300/600, Clean/Prefix safety, JFLEG, sealed real phone EN, and optional official AJIMEE/Anthy.",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & joint decoder calibration run **strictly on internal `val_en` / `val_ro` ONLY**. Evaluates zero-shot on Gold 300/600, Clean/Prefix safety, JFLEG, sealed real phone EN, and optional official AJIMEE/Anthy.",
             "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` so zero CU is wasted on completion or error.",
         ),
         task="unified",
         preset="auto",
         hf_model_repo="KazumaNaka/sumire-qwerty-typo-model-v1",
-        run_id="unified_pilot_v1",
-        epochs=10,
+        run_id="unified_pilot_v2",
+        epochs=14,
         batch_size=512,
         lr="0.0",
         drive_subdir="unified",
@@ -381,8 +383,29 @@ try:
     assert rep_path.is_file(), f"Missing expected eval report: {rep_path}"
     rep = json.loads(rep_path.read_text(encoding="utf-8"))
     print("\\n=== COMPACT SUMMARY ===", flush=True)
-    for key in ("task", "preset", "ktv4_bin_filename", "best_epoch", "tau_en", "tau_ro", "ktv4_export", "ktv4_int8_parity"):
+    for key in (
+        "task",
+        "preset",
+        "ktv4_bin_filename",
+        "best_epoch",
+        "ema_decay",
+        "tau_en",
+        "tau_ro",
+        "decoder_params_en",
+        "decoder_params_ro",
+        "ktv4_export",
+        "ktv4_int8_parity",
+    ):
         print(f"  {key}: {rep.get(key)}", flush=True)
+    for k60 in ("ktv4_int8_gold_en_60", "ktv4_int8_gold_ro_60"):
+        s60 = rep.get(k60) or {}
+        if s60:
+            print(
+                f"  {k60}: n={s60.get('n')} noisy={s60.get('noisy_total')} clean={s60.get('clean_total')} "
+                f"F0.5={s60.get('f05', 0)*100:.2f}% P={s60.get('precision', 0)*100:.2f}% "
+                f"R={s60.get('recall', 0)*100:.2f}% Clean={s60.get('clean_acc', 0)*100:.2f}%",
+                flush=True,
+            )
     print(f"\\n[SUCCESS] Completed TASK={TASK} RUN_ID={RUN_ID} in {(time.time() - t_start)/60:.1f} min.", flush=True)
 finally:
     print(f"\\n[CLEANUP] Total elapsed: {(time.time() - t_start)/60:.1f} min", flush=True)

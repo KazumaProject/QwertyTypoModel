@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
 from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
 from qwerty_typo.noise import (
+    _inject_single_insertion,
     build_en_prefix_and_ambiguity_sets,
     generate_en_sample,
     generate_ro_sample,
@@ -347,6 +348,83 @@ def main() -> None:
         for sp in generate_en_sample("whose", "", rng, clean_vocab, pref_s, ambig_ctx_free_typos=ambig_s):
             assert sp.src != "whos", f"clean_prefix emitted contraction drop whos!: {sp}"
     print("[11] Context-Aware Multi-Target Ambiguity & Full-Length Prefix Guard: PASSED")
+
+    # [12] Pilot v2 Regressions:
+    #   (a) RO insertion generates 0% doubled-vowel bounce (`aa/ii/uu/ee/oo`) deletions across 5,000 samples
+    #   (b) EN contractions generate BOTH apostrophe-drop (`doesnt->doesn't`, `hasnt->hasn't`) AND safe stems (`doesn`, `didn`)
+    #   (c) Rebalanced noise boosts `omit` share (>=14% overall) & diversifies `multi` with 100% round-trip
+    ro_ins_samples = [
+        "arigatou", "byoukippoinaa", "goukakushitaakashitoshite", "konnichiha", "watasihagenki", "toiuhyougenha"
+    ]
+    ro_dbl_vowel_del = 0
+    for i in range(5_000):
+        base = ro_ins_samples[i % len(ro_ins_samples)]
+        noisy = _inject_single_insertion(base, rng, is_romaji=True)
+        if not noisy:
+            continue
+        tags = decompose_to_passes(noisy, base, max_passes=2)
+        assert tags is not None and len(tags) == 1
+        step_src, step_tgt, step_tags = tags[0]
+        assert apply_qwerty_tags(step_src, step_tags) == step_tgt
+        for ti, t in enumerate(step_tags):
+            if t == "$DELETE" and ti > 0:
+                ch = step_src[ti - 1]
+                if ch in "aiueo":
+                    if (ti >= 2 and step_src[ti - 2] == ch) or (ti < len(step_src) and step_src[ti] == ch):
+                        ro_dbl_vowel_del += 1
+    assert ro_dbl_vowel_del == 0, f"RO insertion produced {ro_dbl_vowel_del} doubled-vowel deletions!"
+
+    seen_drops: set[tuple[str, str]] = set()
+    seen_stems: set[str] = set()
+    for cw in ("doesn't", "didn't", "hasn't"):
+        for _ in range(400):
+            for sp in generate_en_sample(cw, "i", rng, clean_vocab, pref_s, leak_guard=full_guard):
+                assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+                assert not is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, clean_vocab)
+                if sp.src != sp.tgt and sp.src == cw.replace("'", ""):
+                    seen_drops.add((sp.src, sp.tgt))
+                elif sp.src == sp.tgt and sp.category == "clean_prefix" and sp.src == cw.split("'")[0]:
+                    seen_stems.add(sp.src)
+    assert ("doesnt", "doesn't") in seen_drops and ("hasnt", "hasn't") in seen_drops, f"Missing contraction drops: {seen_drops}"
+    assert "doesn" in seen_stems and "didn" in seen_stems, f"Missing contraction stems: {seen_stems}"
+
+    sample_en_words = ["application", "tomorrow", "important", "schedule", "message", "question", "different", "available"]
+    en_omit_n = 0
+    en_tot_n = 0
+    en_multi_sigs: set[str] = set()
+    for i in range(6_000):
+        w = sample_en_words[i % len(sample_en_words)]
+        for sp in generate_en_sample(w, "the", rng, clean_vocab, pref_s, ambig_ctx_free_typos=ambig_s):
+            assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+            en_tot_n += 1
+            if sp.category.startswith("omit"):
+                en_omit_n += 1
+            if sp.category.startswith("multi"):
+                sig = "+".join(sorted({t.split("_")[0] for t in sp.tags if t != "$KEEP"}))
+                en_multi_sigs.add(sig)
+    assert en_omit_n / max(1, en_tot_n) >= 0.14, f"EN omit share too low: {en_omit_n}/{en_tot_n}"
+    assert len(en_multi_sigs) >= 2, f"EN multi-edit signatures not diversified: {en_multi_sigs}"
+
+    ro_omit_n = 0
+    ro_tot_n = 0
+    ro_multi_sigs: set[str] = set()
+    for i in range(6_000):
+        k = ro_hammer_kanas[i % len(ro_hammer_kanas)]
+        for sp in generate_ro_sample(k, rng, high_freq_kana, ja_valid_words=ja_words):
+            assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+            ro_tot_n += 1
+            if sp.category.startswith("omit"):
+                ro_omit_n += 1
+            if sp.category.startswith("multi"):
+                sig = "+".join(sorted({t.split("_")[0] for t in sp.tags if t != "$KEEP"}))
+                ro_multi_sigs.add(sig)
+    assert ro_omit_n / max(1, ro_tot_n) >= 0.14, f"RO omit share too low: {ro_omit_n}/{ro_tot_n}"
+    assert len(ro_multi_sigs) >= 2, f"RO multi-edit signatures not diversified: {ro_multi_sigs}"
+    print(
+        f"[12] Pilot v2 noise regressions (0 dbl-vowel RO del, contractions drops+stems OK, "
+        f"omit EN={en_omit_n/en_tot_n*100:.1f}% RO={ro_omit_n/ro_tot_n*100:.1f}%, "
+        f"multi_sigs EN={sorted(en_multi_sigs)} RO={sorted(ro_multi_sigs)}): PASSED"
+    )
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 

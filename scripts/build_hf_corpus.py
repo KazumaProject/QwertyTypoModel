@@ -425,7 +425,7 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
             if not valid_sent or not bunsetsu_list:
                 continue
 
-            # Emit natural 1..4 bunsetsu slices matching smartphone composing lengths (3..32 kana)
+            # Emit natural 1..6 bunsetsu slices matching smartphone composing lengths (3..42 kana, <=78 romaji)
             nb = len(bunsetsu_list)
             for start in range(nb):
                 _, start_pos, start_surf, _ = bunsetsu_list[start]
@@ -433,13 +433,13 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                 if start_pos in ("助詞", "助動詞", "接尾辞") or start_surf in _BAD_RO_START_SURFACES:
                     continue
                 acc = ""
-                for span in range(1, min(5, nb - start + 1)):
+                for span in range(1, min(7, nb - start + 1)):
                     seg_yomi, _, _, end_pos = bunsetsu_list[start + span - 1]
                     acc += seg_yomi
                     kl = len(acc)
                     if kl < 3:
                         continue
-                    if kl > 32 or kl * 2 + 4 > MAX_RO_INPUT_LEN:
+                    if kl > 42 or kl * 2 + 4 > MAX_RO_INPUT_LEN:
                         break
                     # Never end on dangling prefix/adnominal/conjunction (`ぶんしょうをご`) or dup-particle typo
                     if end_pos in _BAD_RO_END_POS or RE_JA_DUP_PARTICLE.search(acc):

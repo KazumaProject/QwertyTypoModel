@@ -374,8 +374,9 @@ def _inject_single_omission(
     or trailing double vowel `ii -> i`, which collide with mid-typing Clean Prefixes!).
     """
     n = len(s)
-    # Never drop a 3-char English word down to an ultra-ambiguous 2-char token (`hw`, `hs`, `nw`, `bt`)
-    if (not is_romaji and n <= 3) or n < 3:
+    # Never drop a 3-char English word down to an ultra-ambiguous 2-char token (`hw`, `hs`, `nw`, `bt`),
+    # and never drop a <=5-char Romaji word (`b-ru`, `m-do`, `ktai`, `aai`, `taio` multi-way collisions!).
+    if (not is_romaji and n <= 3) or (is_romaji and n < 6):
         return None
 
     # 1) Double-letter collapse (respects allow_trailing so trailing `nn`/`ii` is NEVER dropped when False!)
@@ -388,7 +389,8 @@ def _inject_single_omission(
     # 2) Leading omission (<BOS> + $APPEND_* training signal)
     # For English require n >= 6 so 5-letter `_ight`/`_ound`/`_ouse` words don't collapse into 7-way collisions!
     # For Romaji, avoid dropping polite prefix `o` (e.g. `otameshikudasai -> tameshikudasai` which is valid!)
-    min_lead_len = 5 if is_romaji else 6
+    # For English require n >= 6 (`_ight`/`_ound`/`_ouse`); for Romaji require n >= 8 (`ougo`/`a-bo`/`eikei`)
+    min_lead_len = 8 if is_romaji else 6
     if n >= min_lead_len and rng.random() < 0.16:
         if not (is_romaji and s[0] == "o"):
             return s[1:]
@@ -415,25 +417,93 @@ def _inject_single_omission(
     return s[:pos] + s[pos + 1 :]
 
 
-def _inject_single_insertion(s: str, rng: random.Random) -> Optional[str]:
-    """Inject either bounce double-tap (45%) or adjacent-key graze insertion (55%)."""
+def _sample_neighbor_filtered(
+    ch: str,
+    rng: random.Random,
+    *,
+    exclude: frozenset[str] = frozenset(),
+) -> Optional[str]:
+    cands = [(k, w) for k, w in QWERTY_NEIGHBORS.get(ch, ()) if k not in exclude]
+    if not cands:
+        return None
+    total = sum(w for _, w in cands)
+    if total <= 0.0:
+        return None
+    r = rng.random() * total
+    acc = 0.0
+    for k, w in cands:
+        acc += w
+        if r <= acc:
+            return k
+    return cands[-1][0]
+
+
+def _inject_single_insertion(s: str, rng: random.Random, is_romaji: bool = False) -> Optional[str]:
+    """Inject bounce double-tap or adjacent-key graze insertion.
+
+    For Romaji (`is_romaji=True`):
+      - Strictly suppresses ALL doubled-vowel insertions (`aa/ii/uu/ee/oo`), preventing `$DELETE`
+        bias against legitimate Japanese long vowels (`byoukippoinaa`, `goukakushitaakashitoshite`).
+      - Also suppresses bounce double-tap on `nkstpc` (prevents deleting legitimate sokuon / `nn`).
+    """
     n = len(s)
     if n < 2:
         return None
     pos = rng.randint(0, n - 1)
     ch = s[pos]
-    if rng.random() < 0.45:
-        # Bounce double-tap
+    if not is_romaji:
+        if rng.random() < 0.45:
+            ins = ch
+        else:
+            ins = sample_qwerty_neighbor(ch, rng)
+            if not ins:
+                ins = ch
+        if rng.random() < 0.5:
+            return s[:pos] + ins + s[pos:]
+        return s[: pos + 1] + ins + s[pos + 1 :]
+
+    # Romaji-safe insertion: zero vowel bounce, zero sokuon/`n` bounce, zero accidental doubled vowel
+    ins_pos = pos if rng.random() < 0.5 else pos + 1
+    if ch in _VOWELS:
+        ins = _sample_neighbor_filtered(ch, rng, exclude=_VOWELS)
+        if not ins:
+            return None
+    elif ch not in "nkstpc" and rng.random() < 0.25:
         ins = ch
     else:
-        # Neighbor graze
-        ins = sample_qwerty_neighbor(ch, rng)
+        banned: set[str] = set()
+        if ins_pos > 0 and s[ins_pos - 1] in _VOWELS:
+            banned.add(s[ins_pos - 1])
+        if ins_pos < n and s[ins_pos] in _VOWELS:
+            banned.add(s[ins_pos])
+        ins = _sample_neighbor_filtered(ch, rng, exclude=frozenset(banned)) if banned else sample_qwerty_neighbor(ch, rng)
         if not ins:
-            ins = ch
-    # Insert right before or after pos
-    if rng.random() < 0.5:
-        return s[:pos] + ins + s[pos:]
-    return s[: pos + 1] + ins + s[pos + 1 :]
+            return None
+
+    # Final guard against accidental doubled vowel (`aa/ii/uu/ee/oo`)
+    if ins in _VOWELS:
+        if (ins_pos > 0 and s[ins_pos - 1] == ins) or (ins_pos < n and s[ins_pos] == ins):
+            return None
+    return s[:ins_pos] + ins + s[ins_pos:]
+
+
+def _inject_two_edits(s: str, rng: random.Random, is_romaji: bool) -> Optional[str]:
+    """Apply a diversified pair of realistic QWERTY edits for multi-error / 2-pass training."""
+    r = rng.random()
+    if r < 0.30:
+        mid = _inject_single_substitution(s, rng)
+        return _inject_single_substitution(mid, rng) if mid else None
+    if r < 0.55:
+        mid = _inject_single_substitution(s, rng)
+        return _inject_single_omission(mid, rng, is_romaji=is_romaji, allow_trailing=False) if mid else None
+    if r < 0.75:
+        mid = _inject_single_omission(s, rng, is_romaji=is_romaji, allow_trailing=False)
+        return _inject_single_substitution(mid, rng) if mid else None
+    if r < 0.90:
+        mid = _inject_single_substitution(s, rng)
+        return _inject_single_transposition(mid, rng) if mid else None
+    mid = _inject_single_insertion(s, rng, is_romaji=is_romaji)
+    return _inject_single_substitution(mid, rng) if mid else None
 
 
 def _inject_en_cognitive(word: str, rng: random.Random) -> Optional[str]:
@@ -463,7 +533,7 @@ def _inject_en_cognitive(word: str, rng: random.Random) -> Optional[str]:
         if word[i] == word[i + 1] and word[i] not in _VOWELS:
             return word[:i] + word[i + 1 :]
     consonants = [i for i in range(1, len(word) - 1) if word[i] in "lmnprstc" and word[i - 1] != word[i] and word[i + 1] != word[i]]
-    if consonants:
+    if consonants and rng.random() < 0.55:
         pos = rng.choice(consonants)
         return word[:pos] + word[pos] + word[pos:]
     return None
@@ -520,14 +590,27 @@ def generate_en_sample(
         if rng.random() < 0.85 or len(word) < 3:
             return _safe_clean(word, "clean_guard")
 
-    # Choose category according to Rev 3 target mix
+    is_contraction = "'" in word and word.replace("'", "") in UNAMBIGUOUS_CONTRACTION_DROPS
+
+    # Choose category according to Pilot v2 target mix (boosted `$APPEND_*` omit & diversified multi)
     r = rng.random()
-    if r < 0.22:
+    if r < 0.20:
         return _safe_clean(word, "clean")
-    if r < 0.31:
+    if r < 0.29:
         # Clean Prefix (mid-typing protection): strictly len >= 3 and NEVER emit a contraction drop
         # (`canteen[:4] == "cant"`, `whose[:4] == "whos"`) that collides with `cant -> can't` / `whos -> who's`!
+        # For contractions, explicitly protect stems before apostrophe (`doesn`, `didn`, `hasn`, ...) 50% of the time.
         if len(word) >= 5:
+            if is_contraction and rng.random() < 0.50:
+                apos_idx = word.find("'")
+                if apos_idx >= 3:
+                    stem = word[:apos_idx]
+                    if stem not in UNAMBIGUOUS_CONTRACTION_DROPS:
+                        use_ctx = eff_ctx
+                        if leak_guard is None or not leak_guard.is_en_sample_leaked(use_ctx, stem, stem):
+                            return [NoisySample(stem, stem, [KEEP_TAG] * (len(stem) + 1), "clean_prefix", use_ctx, "en")]
+                        if not use_ctx and left_ctx and not leak_guard.is_en_sample_leaked(left_ctx, stem, stem):
+                            return [NoisySample(stem, stem, [KEEP_TAG] * (len(stem) + 1), "clean_prefix", left_ctx, "en")]
             for _ in range(max_retries):
                 cut = rng.randint(3, len(word) - 1)
                 pref = word[:cut]
@@ -554,35 +637,38 @@ def generate_en_sample(
                         return [NoisySample(swapped, word, tags, "swap", eff_ctx, "en")]
         return _safe_clean(word, "clean")
 
-    # Noisy categories (remaining 69%) for len(word) >= 3.
+    # Noisy categories (remaining 71%) for len(word) >= 3.
     # Strictly disable trailing-char omission (`allow_trailing=False`) because `word[:-1]` is a
     # valid mid-typing Clean Prefix (`movemen`, `underneat`, `celebrate`, `pound`)!
-    for _ in range(max_retries):
-        nr = rng.random()
-        if nr < 0.33:
-            noisy = _inject_single_substitution(word, rng)
-            cat_hint = "sub_2d"
-        elif nr < 0.52:
-            noisy = _inject_single_transposition(word, rng)
-            cat_hint = "swap"
-        elif nr < 0.70:
-            noisy = _inject_single_omission(word, rng, is_romaji=False, allow_trailing=False)
-            cat_hint = "omit"
-        elif nr < 0.82:
-            noisy = _inject_single_insertion(word, rng)
-            cat_hint = "ins"
-        elif nr < 0.94:
-            noisy = _inject_en_cognitive(word, rng)
+    for attempt in range(max_retries):
+        if attempt == 0 and is_contraction and rng.random() < 0.45:
+            noisy = word.replace("'", "")
             cat_hint = "cognitive"
         else:
-            # Multi-edit (2 errors) on longer words
-            if len(word) >= 6:
-                mid = _inject_single_substitution(word, rng) or _inject_single_omission(word, rng, is_romaji=False)
-                noisy = _inject_single_omission(mid, rng, is_romaji=False) if mid else None
-                cat_hint = "multi"
-            else:
+            nr = rng.random()
+            if nr < 0.28:
                 noisy = _inject_single_substitution(word, rng)
                 cat_hint = "sub_2d"
+            elif nr < 0.43:
+                noisy = _inject_single_transposition(word, rng)
+                cat_hint = "swap"
+            elif nr < 0.69:
+                noisy = _inject_single_omission(word, rng, is_romaji=False, allow_trailing=False)
+                cat_hint = "omit"
+            elif nr < 0.80:
+                noisy = _inject_single_insertion(word, rng, is_romaji=False)
+                cat_hint = "ins"
+            elif nr < 0.92:
+                noisy = _inject_en_cognitive(word, rng)
+                cat_hint = "cognitive"
+            else:
+                # Diversified Multi-edit (2 errors) on longer words
+                if len(word) >= 6:
+                    noisy = _inject_two_edits(word, rng, is_romaji=False)
+                    cat_hint = "multi"
+                else:
+                    noisy = _inject_single_substitution(word, rng)
+                    cat_hint = "sub_2d"
 
         if not noisy or noisy == word or len(noisy) < 3:
             continue
@@ -676,9 +762,9 @@ def generate_ro_sample(
         return _safe_ro_clean("clean_guard")
 
     r = rng.random()
-    if r < 0.22:
+    if r < 0.21:
         return _safe_ro_clean("clean")
-    if r < 0.32:
+    if r < 0.30:
         # Clean Prefix (mid-typing protection, including unfinished consonant tails like `arigat`, `konn`)
         if len(clean_ro) >= 5:
             for _ in range(max_retries):
@@ -691,22 +777,21 @@ def generate_ro_sample(
 
     for _ in range(max_retries):
         nr = rng.random()
-        if nr < 0.36:
+        if nr < 0.30:
             noisy = _inject_single_substitution(clean_ro, rng)
             cat_hint = "sub_2d"
-        elif nr < 0.56:
+        elif nr < 0.46:
             noisy = _inject_single_transposition(clean_ro, rng)
             cat_hint = "swap"
-        elif nr < 0.77:
+        elif nr < 0.75:
             noisy = _inject_single_omission(clean_ro, rng, is_romaji=True, allow_trailing=False)
             cat_hint = "omit"
-        elif nr < 0.91:
-            noisy = _inject_single_insertion(clean_ro, rng)
+        elif nr < 0.88:
+            noisy = _inject_single_insertion(clean_ro, rng, is_romaji=True)
             cat_hint = "ins"
         else:
-            if len(clean_ro) >= 10:
-                mid = _inject_single_substitution(clean_ro, rng) or _inject_single_omission(clean_ro, rng, is_romaji=True)
-                noisy = _inject_single_omission(mid, rng, is_romaji=True) if mid else None
+            if len(clean_ro) >= 8:
+                noisy = _inject_two_edits(clean_ro, rng, is_romaji=True)
                 cat_hint = "multi"
             else:
                 noisy = _inject_single_substitution(clean_ro, rng)

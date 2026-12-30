@@ -59,7 +59,7 @@ from qwerty_typo.evaluator import (
     load_official_ajimee_splits,
     load_official_anthy_cases,
     strip_error_examples,
-    sweep_tau_on_val,
+    sweep_decoder_params_on_val,
 )
 from qwerty_typo.model import (
     MODEL_PRESETS,
@@ -68,6 +68,7 @@ from qwerty_typo.model import (
     default_preset_for_task,
     export_pt_to_ktv4_bin,
     ktv4_bin_filename_for_task,
+    resolve_decoder_params,
     verify_ktv4_int8_parity,
 )
 from qwerty_typo.vocab import (
@@ -79,6 +80,87 @@ from qwerty_typo.vocab import (
     TAG_VOCAB,
     VALID_TASKS,
 )
+
+
+class ModelEMA:
+    """Minimal leak-free EMA shadow parameter tracker (detached FP32 clones only, zero model refs)."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.998):
+        self.decay = float(decay)
+        self.updates = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            name: p.detach().float().clone()
+            for name, p in model.named_parameters()
+            if p.requires_grad
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.updates += 1
+        eff_decay = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        one_minus = 1.0 - eff_decay
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            self.shadow[name].mul_(eff_decay).add_(p.detach().float(), alpha=one_minus)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "decay": self.decay,
+            "updates": self.updates,
+            "shadow": {k: v.detach().cpu() for k, v in self.shadow.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, Any], device: torch.device) -> None:
+        self.decay = float(state.get("decay", self.decay))
+        self.updates = int(state.get("updates", 0))
+        sh = state.get("shadow", {})
+        for k in list(self.shadow.keys()):
+            if k in sh:
+                self.shadow[k] = sh[k].detach().float().to(device).clone()
+
+    @torch.no_grad()
+    def swap_into(self, model: nn.Module) -> dict[str, torch.Tensor]:
+        backup: dict[str, torch.Tensor] = {}
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            backup[name] = p.detach().clone()
+            p.copy_(self.shadow[name].to(dtype=p.dtype, device=p.device))
+        return backup
+
+    @staticmethod
+    @torch.no_grad()
+    def restore_from(model: nn.Module, backup: dict[str, torch.Tensor]) -> None:
+        for name, p in model.named_parameters():
+            if name in backup:
+                p.copy_(backup[name])
+
+
+def _stratified_gold_slice(cases: list[dict[str, Any]], n: int = 60) -> list[dict[str, Any]]:
+    """Round-robin stratified slice across ALL categories so INT8 parity tests clean AND every typo type."""
+    if len(cases) <= n:
+        return list(cases)
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for rec in cases:
+        cat = str(rec.get("category") or "unknown")
+        by_cat.setdefault(cat, []).append(rec)
+    keys = sorted(by_cat.keys())
+    out: list[dict[str, Any]] = []
+    round_idx = 0
+    while len(out) < n:
+        added = False
+        for k in keys:
+            bucket = by_cat[k]
+            if round_idx < len(bucket):
+                out.append(bucket[round_idx])
+                added = True
+                if len(out) >= n:
+                    break
+        if not added:
+            break
+        round_idx += 1
+    return out
 
 
 def _select_device(requested: str) -> tuple[torch.device, bool, bool]:
@@ -262,9 +344,9 @@ def _write_model_card(out_dir: Path, config: dict[str, Any], report: dict[str, A
     table_rows = "\n".join(rows)
     tau_parts = []
     if task in ("en", "unified"):
-        tau_parts.append(f"`tau_en={report.get('tau_en')}`")
+        tau_parts.append(f"`tau_en={report.get('tau_en')}` (`{report.get('decoder_params_en')}`)")
     if task in ("ro", "unified"):
-        tau_parts.append(f"`tau_ro={report.get('tau_ro')}`")
+        tau_parts.append(f"`tau_ro={report.get('tau_ro')}` (`{report.get('decoder_params_ro')}`)")
     tau_line = ", ".join(tau_parts)
 
     readme = f"""---
@@ -323,8 +405,13 @@ def main() -> None:
     p.add_argument("--max-len", type=int, default=0, help="0 -> preset value")
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--edit-loss-weight", type=float, default=0.0, help="0 -> task default")
-    p.add_argument("--delete-swap-loss-weight", type=float, default=0.0, help="0 -> task default")
+    p.add_argument("--delete-swap-loss-weight", type=float, default=0.0, help="Legacy alias for delete+swap weight")
+    p.add_argument("--delete-loss-weight", type=float, default=0.0, help="0 -> task default")
+    p.add_argument("--swap-loss-weight", type=float, default=0.0, help="0 -> task default")
     p.add_argument("--append-loss-weight", type=float, default=0.0, help="0 -> task default")
+    p.add_argument("--ema-decay", type=float, default=0.998, help="EMA shadow weight decay (0.0 disables)")
+    p.add_argument("--ro-long-concat-prob", type=float, default=0.10, help="Dynamic long RO concat slot fraction")
+    p.add_argument("--en-contraction-repeat", type=int, default=3, help="Upsampling factor for EN contractions")
     p.add_argument("--label-smoothing", type=float, default=0.005)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
@@ -362,21 +449,36 @@ def main() -> None:
 
     if task == "en":
         lr = args.lr if args.lr > 0 else 1e-3
-        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.5
-        del_swap_w = args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.9
-        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.1
+        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
+        del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.6
+        )
+        swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
+        )
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.8
         ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
     elif task == "ro":
         lr = args.lr if args.lr > 0 else 1e-3
-        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
-        del_swap_w = args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
-        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.2
+        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.7
+        del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.5
+        )
+        swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
+        )
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 3.0
         ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
     else:
         lr = args.lr if args.lr > 0 else 8e-4
         edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
-        del_swap_w = args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
-        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.2
+        del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.6
+        )
+        swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
+        )
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.8
         ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 2
 
     t0_all = time.time()
@@ -389,7 +491,9 @@ def main() -> None:
         use_bf16 = False
     print(
         f"[CFG] task={task} preset={preset_name} bin={ktv4_bin_name} lr={lr} "
-        f"weights=(edit={edit_w}, del_swap={del_swap_w}, append={append_w}) ro_repeat={ro_repeat}",
+        f"weights=(edit={edit_w}, del={del_w}, swap={swap_w}, append={append_w}) "
+        f"ema_decay={args.ema_decay} ro_repeat={ro_repeat} ro_long_concat={args.ro_long_concat_prob} "
+        f"en_contr_rep={args.en_contraction_repeat}",
         flush=True,
     )
     print(f"[DEVICE] {device} | bf16={use_bf16} | fp16={use_fp16}", flush=True)
@@ -424,7 +528,15 @@ def main() -> None:
             flush=True,
         )
 
-        train_ds = DynamicQwertyTrainDataset(data, task=task, max_len=max_len, ro_repeat=ro_repeat, seed=args.seed)
+        train_ds = DynamicQwertyTrainDataset(
+            data,
+            task=task,
+            max_len=max_len,
+            ro_repeat=ro_repeat,
+            ro_long_concat_prob=args.ro_long_concat_prob,
+            en_contraction_repeat=args.en_contraction_repeat,
+            seed=args.seed,
+        )
         est_lens = train_ds.estimated_lengths()
         sampler = LengthBucketBatchSampler(est_lens, batch_size=args.batch_size, seed=args.seed)
 
@@ -454,8 +566,10 @@ def main() -> None:
         class_weights = torch.full((len(TAG_VOCAB),), edit_w, dtype=torch.float32, device=device)
         class_weights[keep_id] = 1.0
         for tid, tname in enumerate(TAG_VOCAB):
-            if tname == DELETE_TAG or tname == SWAP_NEXT_TAG:
-                class_weights[tid] = del_swap_w
+            if tname == DELETE_TAG:
+                class_weights[tid] = del_w
+            elif tname == SWAP_NEXT_TAG:
+                class_weights[tid] = swap_w
             elif tname.startswith("$APPEND_"):
                 class_weights[tid] = append_w
         criterion = nn.CrossEntropyLoss(
@@ -464,7 +578,25 @@ def main() -> None:
             label_smoothing=args.label_smoothing,
         )
 
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.weight_decay)
+        # Standard Transformer AdamW param groups: no weight decay on LayerNorm, biases, or embeddings
+        decay_params: list[nn.Parameter] = []
+        no_decay_params: list[nn.Parameter] = []
+        for pname, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.ndim >= 2 and "emb" not in pname:
+                decay_params.append(param)
+            else:
+                no_decay_params.append(param)
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay_params, "weight_decay": args.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
+            lr=lr,
+        )
+        ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
+
         steps_per_ep = min(len(sampler), args.max_steps_per_epoch) if args.max_steps_per_epoch > 0 else len(sampler)
         total_steps = max(1, args.epochs * steps_per_ep)
         warmup_steps = max(1, int(total_steps * 0.05))
@@ -473,7 +605,7 @@ def main() -> None:
             if step < warmup_steps:
                 return float(step + 1) / float(warmup_steps)
             progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+            return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
         scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and use_fp16))
@@ -505,6 +637,8 @@ def main() -> None:
             model.load_state_dict(ckpt["model"])
             optimizer.load_state_dict(ckpt["optimizer"])
             scheduler.load_state_dict(ckpt["scheduler"])
+            if ema is not None and ckpt.get("ema") is not None:
+                ema.load_state_dict(ckpt["ema"], device)
             start_epoch = int(ckpt["epoch"]) + 1
             best_val_score = float(ckpt.get("best_val_score", -1.0))
             print(f"[RESUME] Resuming from epoch {start_epoch} (best_val_score={best_val_score:.4f})", flush=True)
@@ -512,7 +646,15 @@ def main() -> None:
         grad_flow_info: Optional[dict[str, Any]] = None
         epoch_history: list[dict[str, Any]] = []
         val_en_mon = val_en_cases[: min(2_000, len(val_en_cases))]
-        val_ro_mon = val_ro_cases[: min(2_000, len(val_ro_cases))]
+        if len(val_ro_cases) > 2_000:
+            long_ro = [c for c in val_ro_cases if str(c.get("category", "")).startswith("long_")]
+            std_ro = [c for c in val_ro_cases if not str(c.get("category", "")).startswith("long_")]
+            val_ro_mon = std_ro[: max(0, 2_000 - len(long_ro))] + long_ro
+        else:
+            val_ro_mon = list(val_ro_cases)
+        mon_dp_en = resolve_decoder_params(mode="en", tau=0.80)
+        mon_dp_ro = resolve_decoder_params(mode="ro", tau=0.80)
+        non_blk = device.type == "cuda"
 
         # 4. Training loop
         for epoch in range(start_epoch, args.epochs):
@@ -533,9 +675,9 @@ def main() -> None:
             total_loss = 0.0
             steps = 0
             for input_ids, attention_mask, labels in loader:
-                input_ids = input_ids.to(device, non_blocking=True)
-                attention_mask = attention_mask.to(device, non_blocking=True)
-                labels = labels.to(device, non_blocking=True)
+                input_ids = input_ids.to(device, non_blocking=non_blk)
+                attention_mask = attention_mask.to(device, non_blocking=non_blk)
+                labels = labels.to(device, non_blocking=non_blk)
 
                 optimizer.zero_grad(set_to_none=True)
                 if use_bf16 and device.type in ("cuda", "mps"):
@@ -570,6 +712,8 @@ def main() -> None:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
 
+                if ema is not None:
+                    ema.update(model)
                 scheduler.step()
                 total_loss += float(loss.item())
                 steps += 1
@@ -579,37 +723,81 @@ def main() -> None:
             del loader
             avg_loss = total_loss / max(1, steps)
 
-            # Monitor strictly on internal Val ONLY (NEVER peek at Gold or official benchmarks!)
+            # Monitor & checkpoint best strictly using EMA weights (when enabled) on internal Val ONLY
             m_en: dict[str, Any] = {}
             m_ro: dict[str, Any] = {}
             ro_k: dict[str, Any] = {}
-            if need_en:
-                m_en = evaluate_cases_pytorch(
-                    model, val_en_mon, mode="en", device=device, tau=0.80, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False
-                )
-            if need_ro:
-                m_ro = evaluate_cases_pytorch(
-                    model, val_ro_mon, mode="ro", device=device, tau=0.80, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False
-                )
-                ro_k = m_ro["kana_metrics"]
+            ema_backup = ema.swap_into(model) if ema is not None else None
+            try:
+                if need_en:
+                    m_en = evaluate_cases_pytorch(
+                        model,
+                        val_en_mon,
+                        mode="en",
+                        device=device,
+                        tau=mon_dp_en["tau"],
+                        max_keep_prob=mon_dp_en["max_keep_prob"],
+                        del_tau=mon_dp_en["del_tau"],
+                        two_axis_max_keep=mon_dp_en["two_axis_max_keep"],
+                        two_axis_min_top1=mon_dp_en["two_axis_min_top1"],
+                        batch_size=args.batch_size,
+                        use_bf16=use_bf16,
+                        compute_top3=False,
+                    )
+                if need_ro:
+                    m_ro = evaluate_cases_pytorch(
+                        model,
+                        val_ro_mon,
+                        mode="ro",
+                        device=device,
+                        tau=mon_dp_ro["tau"],
+                        max_keep_prob=mon_dp_ro["max_keep_prob"],
+                        del_tau=mon_dp_ro["del_tau"],
+                        two_axis_max_keep=mon_dp_ro["two_axis_max_keep"],
+                        two_axis_min_top1=mon_dp_ro["two_axis_min_top1"],
+                        batch_size=args.batch_size,
+                        use_bf16=use_bf16,
+                        compute_top3=False,
+                    )
+                    ro_k = m_ro["kana_metrics"]
 
-            if task == "en":
-                val_score = 0.70 * m_en["f05"] + 0.30 * m_en["clean_acc"]
-                val_msg = f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}%"
-            elif task == "ro":
-                val_score = 0.70 * ro_k["kana_f05"] + 0.30 * ro_k["kana_clean_acc"]
-                val_msg = f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
-            else:
-                val_score = (
-                    0.35 * m_en["f05"]
-                    + 0.15 * m_en["clean_acc"]
-                    + 0.35 * ro_k["kana_f05"]
-                    + 0.15 * ro_k["kana_clean_acc"]
-                )
-                val_msg = (
-                    f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}% | "
-                    f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
-                )
+                if task == "en":
+                    val_score = 0.70 * m_en["f05"] + 0.30 * m_en["clean_acc"]
+                    val_msg = f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}%"
+                elif task == "ro":
+                    val_score = 0.70 * ro_k["kana_f05"] + 0.30 * ro_k["kana_clean_acc"]
+                    val_msg = f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
+                else:
+                    val_score = (
+                        0.35 * m_en["f05"]
+                        + 0.15 * m_en["clean_acc"]
+                        + 0.35 * ro_k["kana_f05"]
+                        + 0.15 * ro_k["kana_clean_acc"]
+                    )
+                    val_msg = (
+                        f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}% | "
+                        f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
+                    )
+
+                if val_score > best_val_score or not ckpt_best.is_file():
+                    best_val_score = val_score
+                    torch.save(
+                        {
+                            "model": model.state_dict(),
+                            "config": config,
+                            "epoch": epoch,
+                            "best_val_score": best_val_score,
+                            "ema_used": ema is not None,
+                            "git_sha": _git_sha(),
+                        },
+                        ckpt_best,
+                    )
+                    saved_best_msg = f"  -> Saved best checkpoint (val_score={best_val_score:.4f}, ema={ema is not None})"
+                else:
+                    saved_best_msg = ""
+            finally:
+                if ema_backup is not None:
+                    ModelEMA.restore_from(model, ema_backup)
 
             dt = time.time() - t_ep
             ep_rec: dict[str, Any] = {
@@ -631,26 +819,15 @@ def main() -> None:
                 f"{val_msg} | score={val_score:.4f}",
                 flush=True,
             )
-
-            if val_score > best_val_score or not ckpt_best.is_file():
-                best_val_score = val_score
-                torch.save(
-                    {
-                        "model": model.state_dict(),
-                        "config": config,
-                        "epoch": epoch,
-                        "best_val_score": best_val_score,
-                        "git_sha": _git_sha(),
-                    },
-                    ckpt_best,
-                )
-                print(f"  -> Saved best checkpoint (val_score={best_val_score:.4f})", flush=True)
+            if saved_best_msg:
+                print(saved_best_msg, flush=True)
 
             torch.save(
                 {
                     "model": model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
+                    "ema": ema.state_dict() if ema is not None else None,
                     "config": config,
                     "epoch": epoch,
                     "best_val_score": best_val_score,
@@ -661,26 +838,39 @@ def main() -> None:
             _backup_checkpoint_to_drive(args.out_dir, args.drive_backup_dir, ktv4_bin_name)
             _clear_device_cache(device)
 
-        # 5. Load best checkpoint, calibrate `tau_en` and/or `tau_ro` STRICTLY on internal Val ONLY
+        del ema
+
+        # 5. Load best checkpoint, jointly calibrate decoder params STRICTLY on internal Val ONLY
         if not ckpt_best.is_file():
             raise RuntimeError(f"Missing best checkpoint at {ckpt_best}; cannot calibrate/export.")
         best_ckpt = torch.load(ckpt_best, map_location=device, weights_only=False)
         model.load_state_dict(best_ckpt["model"])
         model.eval()
 
+        dp_en: Optional[dict[str, float]] = None
+        dp_ro: Optional[dict[str, float]] = None
         tau_en: Optional[float] = None
         tau_ro: Optional[float] = None
         val_en_sweep: dict[str, Any] = {}
         val_ro_sweep: dict[str, Any] = {}
         if need_en:
-            tau_en, val_en_sweep = sweep_tau_on_val(
+            dp_en, val_en_sweep = sweep_decoder_params_on_val(
                 model, val_en_cases, mode="en", device=device, batch_size=args.batch_size, use_bf16=use_bf16
             )
+            tau_en = dp_en["tau"]
+            config["decoder_params_en"] = dp_en
         if need_ro:
-            tau_ro, val_ro_sweep = sweep_tau_on_val(
+            dp_ro, val_ro_sweep = sweep_decoder_params_on_val(
                 model, val_ro_cases, mode="ro", device=device, batch_size=args.batch_size, use_bf16=use_bf16
             )
-        print(f"[CALIBRATION] Val-only optimal thresholds: tau_en={tau_en}, tau_ro={tau_ro}", flush=True)
+            tau_ro = dp_ro["tau"]
+            config["decoder_params_ro"] = dp_ro
+
+        # Persist calibrated decoder params into both config.json and best_model.pt config metadata
+        best_ckpt["config"] = config
+        torch.save(best_ckpt, ckpt_best)
+        (args.out_dir / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[CALIBRATION] Val-only optimal decoder params: en={dp_en}, ro={dp_ro}", flush=True)
 
         # 6. Full Held-Out Evaluation Suite (zero tuning on held-out sets!)
         clean_en_suite, clean_ro_suite = build_clean_safety_suite(
@@ -698,15 +888,26 @@ def main() -> None:
         official_ja_res: dict[str, Any] = {}
 
         if need_en:
-            assert tau_en is not None
-            val_en_full = evaluate_cases_pytorch(model, val_en_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
-            gold_en_res = evaluate_cases_pytorch(model, data.gold_en, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
-            safety_en_res = evaluate_cases_pytorch(model, clean_en_suite, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+            assert dp_en is not None and tau_en is not None
+            en_kw = dict(
+                mode="en",
+                device=device,
+                tau=dp_en["tau"],
+                max_keep_prob=dp_en["max_keep_prob"],
+                del_tau=dp_en["del_tau"],
+                two_axis_max_keep=dp_en["two_axis_max_keep"],
+                two_axis_min_top1=dp_en["two_axis_min_top1"],
+                batch_size=args.batch_size,
+                use_bf16=use_bf16,
+            )
+            val_en_full = evaluate_cases_pytorch(model, val_en_cases, **en_kw)
+            gold_en_res = evaluate_cases_pytorch(model, data.gold_en, **en_kw)
+            safety_en_res = evaluate_cases_pytorch(model, clean_en_suite, compute_top3=False, **en_kw)
 
             if not args.skip_jfleg:
                 try:
                     jfleg_cases = fetch_jfleg_test_cases(data.clean_en_vocab)
-                    jfleg_res = evaluate_cases_pytorch(model, jfleg_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+                    jfleg_res = evaluate_cases_pytorch(model, jfleg_cases, **en_kw)
                     print(
                         f"[JFLEG REAL EN] n={jfleg_res['n']} (typos={jfleg_res['noisy_total']}, clean={jfleg_res['clean_total']}) | "
                         f"F0.5={jfleg_res['f05']*100:.2f}% P={jfleg_res['precision']*100:.2f}% R={jfleg_res['recall']*100:.2f}% "
@@ -720,7 +921,7 @@ def main() -> None:
             if not args.skip_real_phone_en:
                 try:
                     phone_cases = fetch_real_phone_en_test_cases(data.clean_en_vocab, token=hf_token)
-                    real_phone_en_res = evaluate_cases_pytorch(model, phone_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+                    real_phone_en_res = evaluate_cases_pytorch(model, phone_cases, **en_kw)
                     print(
                         f"[REAL PHONE EN SEALED] n={real_phone_en_res['n']} (typos={real_phone_en_res['noisy_total']}, clean={real_phone_en_res['clean_total']}) | "
                         f"F0.5={real_phone_en_res['f05']*100:.2f}% P={real_phone_en_res['precision']*100:.2f}% R={real_phone_en_res['recall']*100:.2f}% "
@@ -734,48 +935,98 @@ def main() -> None:
             if args.en_real_keylog_jsonl is not None and args.en_real_keylog_jsonl.is_file():
                 en_keylog_cases = load_custom_eval_jsonl(args.en_real_keylog_jsonl, mode="en")
                 if en_keylog_cases:
-                    r = evaluate_cases_pytorch(model, en_keylog_cases, mode="en", device=device, tau=tau_en, batch_size=args.batch_size, use_bf16=use_bf16)
+                    r = evaluate_cases_pytorch(model, en_keylog_cases, **en_kw)
                     official_en_res["real_mobile_keylog_en"] = strip_error_examples(r)
 
         if need_ro:
-            assert tau_ro is not None
-            val_ro_full = evaluate_cases_pytorch(model, val_ro_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
-            gold_ro_res = evaluate_cases_pytorch(model, data.gold_ro, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
-            safety_ro_res = evaluate_cases_pytorch(model, clean_ro_suite, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+            assert dp_ro is not None and tau_ro is not None
+            ro_kw = dict(
+                mode="ro",
+                device=device,
+                tau=dp_ro["tau"],
+                max_keep_prob=dp_ro["max_keep_prob"],
+                del_tau=dp_ro["del_tau"],
+                two_axis_max_keep=dp_ro["two_axis_max_keep"],
+                two_axis_min_top1=dp_ro["two_axis_min_top1"],
+                batch_size=args.batch_size,
+                use_bf16=use_bf16,
+            )
+            val_ro_full = evaluate_cases_pytorch(model, val_ro_cases, **ro_kw)
+            gold_ro_res = evaluate_cases_pytorch(model, data.gold_ro, **ro_kw)
+            safety_ro_res = evaluate_cases_pytorch(model, clean_ro_suite, compute_top3=False, **ro_kw)
 
             if args.ajimee_v2_dir is not None:
                 for split_name, split_cases in load_official_ajimee_splits(args.ajimee_v2_dir).items():
                     if split_cases:
-                        r = evaluate_cases_pytorch(model, split_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+                        r = evaluate_cases_pytorch(model, split_cases, compute_top3=False, **ro_kw)
                         official_ja_res[split_name] = strip_error_examples(r)
             if args.anthy_jsonl is not None:
                 anthy_cases = load_official_anthy_cases(args.anthy_jsonl)
                 if anthy_cases:
-                    r = evaluate_cases_pytorch(model, anthy_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16, compute_top3=False)
+                    r = evaluate_cases_pytorch(model, anthy_cases, compute_top3=False, **ro_kw)
                     official_ja_res["anthy"] = strip_error_examples(r)
             if args.ro_real_keylog_jsonl is not None and args.ro_real_keylog_jsonl.is_file():
                 keylog_cases = load_custom_eval_jsonl(args.ro_real_keylog_jsonl, mode="ro")
                 if keylog_cases:
-                    r = evaluate_cases_pytorch(model, keylog_cases, mode="ro", device=device, tau=tau_ro, batch_size=args.batch_size, use_bf16=use_bf16)
+                    r = evaluate_cases_pytorch(model, keylog_cases, **ro_kw)
                     official_ja_res["real_mobile_keylog_ro"] = strip_error_examples(r)
 
-        # 7. Export KTV4 INT8 binary & verify numerical parity against PyTorch FP32
+        # 7. Export KTV4 INT8 binary & verify numerical parity on STRATIFIED clean + noisy slices
         ktv4_path = args.out_dir / ktv4_bin_name
         ktv4_info = export_pt_to_ktv4_bin(ckpt_best, ktv4_path)
+        en_strat = _stratified_gold_slice(data.gold_en, 60) if need_en else []
+        ro_strat = _stratified_gold_slice(data.gold_ro, 60) if need_ro else []
         parity_samples: list[tuple[str, str, str]] = []
         if need_en:
-            parity_samples.extend(
-                ("en", str(c.get("left_ctx") or ""), str(c["src"])) for c in data.gold_en[: (48 if task == "en" else 24)]
-            )
+            parity_samples.extend(("en", str(c.get("left_ctx") or ""), str(c["src"])) for c in en_strat[: (60 if task == "en" else 30)])
         if need_ro:
-            parity_samples.extend(
-                ("ro", "", str(c["src"])) for c in data.gold_ro[: (48 if task == "ro" else 24)]
-            )
-        parity_info = verify_ktv4_int8_parity(model, ktv4_path, parity_samples)
-        # Also evaluate the actual INT8 binary directly on a Gold slice
+            parity_samples.extend(("ro", "", str(c["src"])) for c in ro_strat[: (60 if task == "ro" else 30)])
+        primary_dp = dp_en if (task == "en" and dp_en is not None) else (dp_ro if dp_ro is not None else dp_en)
+        assert primary_dp is not None
+        parity_info = verify_ktv4_int8_parity(
+            model,
+            ktv4_path,
+            parity_samples,
+            tau=primary_dp["tau"],
+            max_keep_prob=primary_dp["max_keep_prob"],
+            del_tau=primary_dp["del_tau"],
+            two_axis_max_keep=primary_dp["two_axis_max_keep"],
+            two_axis_min_top1=primary_dp["two_axis_min_top1"],
+        )
+        # Also evaluate the actual INT8 binary directly on stratified 60-sample Gold slices (clean + all typo types!)
         int8_runner = KTV4Int8NumpyRunner(ktv4_path)
-        int8_gold_en_30 = strip_error_examples(evaluate_cases_ktv4_int8(int8_runner, data.gold_en[:30], mode="en", tau=tau_en)) if (need_en and tau_en is not None) else {}
-        int8_gold_ro_30 = strip_error_examples(evaluate_cases_ktv4_int8(int8_runner, data.gold_ro[:30], mode="ro", tau=tau_ro)) if (need_ro and tau_ro is not None) else {}
+        int8_gold_en_60 = (
+            strip_error_examples(
+                evaluate_cases_ktv4_int8(
+                    int8_runner,
+                    en_strat,
+                    mode="en",
+                    tau=dp_en["tau"],
+                    max_keep_prob=dp_en["max_keep_prob"],
+                    del_tau=dp_en["del_tau"],
+                    two_axis_max_keep=dp_en["two_axis_max_keep"],
+                    two_axis_min_top1=dp_en["two_axis_min_top1"],
+                )
+            )
+            if (need_en and dp_en is not None)
+            else {}
+        )
+        int8_gold_ro_60 = (
+            strip_error_examples(
+                evaluate_cases_ktv4_int8(
+                    int8_runner,
+                    ro_strat,
+                    mode="ro",
+                    tau=dp_ro["tau"],
+                    max_keep_prob=dp_ro["max_keep_prob"],
+                    del_tau=dp_ro["del_tau"],
+                    two_axis_max_keep=dp_ro["two_axis_max_keep"],
+                    two_axis_min_top1=dp_ro["two_axis_min_top1"],
+                )
+            )
+            if (need_ro and dp_ro is not None)
+            else {}
+        )
         del int8_runner
         _clear_device_cache(device)
 
@@ -789,8 +1040,11 @@ def main() -> None:
             "corpus_git_sha": data.manifest.get("git_sha", ""),
             "best_epoch": int(best_ckpt["epoch"]) + 1,
             "best_val_score": round(float(best_ckpt.get("best_val_score", 0.0)), 4),
+            "ema_decay": args.ema_decay,
             "tau_en": tau_en,
             "tau_ro": tau_ro,
+            "decoder_params_en": dp_en,
+            "decoder_params_ro": dp_ro,
             "elapsed_sec": round(time.time() - t0_all, 1),
             "grad_flow_check": grad_flow_info,
             "epoch_history": epoch_history,
@@ -808,8 +1062,8 @@ def main() -> None:
             "official_ja_benchmarks": official_ja_res,
             "ktv4_export": ktv4_info,
             "ktv4_int8_parity": parity_info,
-            "ktv4_int8_gold_en_30": int8_gold_en_30,
-            "ktv4_int8_gold_ro_30": int8_gold_ro_30,
+            "ktv4_int8_gold_en_60": int8_gold_en_60,
+            "ktv4_int8_gold_ro_60": int8_gold_ro_60,
         }
 
         error_analysis = {

@@ -18,6 +18,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from qwerty_typo.dataset import CorpusSplitData, DynamicQwertyTrainDataset
 from qwerty_typo.evaluator import compute_typo_metrics, katakana_to_hiragana
@@ -30,9 +32,11 @@ from qwerty_typo.model import (
     decode_qwerty_topk_from_logits,
     export_pt_to_ktv4_bin,
     predict_qwerty_batch,
+    resolve_decoder_params,
     safe_encode_input,
     verify_ktv4_int8_parity,
 )
+from train_qwerty_typo import ModelEMA, _stratified_gold_slice
 from qwerty_typo.vocab import (
     BOS_EN_TOKEN,
     BOS_RO_TOKEN,
@@ -258,12 +262,79 @@ def main() -> None:
     assert m["kana_metrics"]["kana_em"] == 1.0
     print("[6] Evaluator Romaji/Kana-equivalence metrics: PASSED")
 
-    # [7] WeakReference check on unified QwertyTypoV4Model
+    # [7] Pilot v2 Regressions: sinusoidal pos_emb, decoupled decoder params, RO long concat,
+    #     EN contraction upsampling, stratified INT8 slice, MPS multi-chunk parity, and EMA WeakRef check.
+    pos_w = model.pos_emb.weight.detach().float().cpu()
+    assert torch.isfinite(pos_w).all()
+    p64, p65 = pos_w[64], pos_w[65]
+    cos_sim = float(torch.nn.functional.cosine_similarity(p64.unsqueeze(0), p65.unsqueeze(0)).item())
+    assert cos_sim > 0.90, f"Sinusoidal pos_emb[64..65] not smooth! cos_sim={cos_sim:.4f}"
+
+    dp_en_70 = resolve_decoder_params(mode="en", tau=0.70)
+    assert dp_en_70["max_keep_prob"] > 0.25, f"max_keep_prob still clamped at tau=0.70: {dp_en_70}"
+    dp_ro_65 = resolve_decoder_params(mode="ro", tau=0.65)
+    assert dp_ro_65["del_tau"] >= 0.84, f"RO del_tau too low at tau=0.65: {dp_ro_65}"
+
+    # Verify RO long-sequence concatenation emits >=55..<=84 tokens & EN contraction upsampling works
+    long_data = CorpusSplitData(
+        en_rows=[("i", "doesn't", False), ("i_like", "coffee", False)],
+        ro_rows=[("ありがとうございます", False), ("きょうはいいおてんきですね", False), ("あしたのよていをかくにんする", False)],
+        val_en_rows=[],
+        val_ro_rows=[],
+        gold_en=[],
+        gold_ro=[],
+        clean_en_vocab=frozenset({"i", "like", "coffee", "doesn't"}),
+        en_prefix_set=frozenset(),
+        ambig_ctx_free_typos=frozenset(),
+        high_freq_kana=frozenset(),
+        ja_valid_words=frozenset({"ありがとう"}),
+        train_leak_guard=EvalLeakGuard(),
+        manifest={},
+    )
+    ds_en_c = DynamicQwertyTrainDataset(long_data, task="en", max_len=MAX_SEQ_LEN_EN, en_contraction_repeat=3)
+    assert len(ds_en_c) == 4, f"Expected 3x contraction upsampling (1*3 + 1 = 4), got {len(ds_en_c)}"
+    ds_ro_l = DynamicQwertyTrainDataset(long_data, task="ro", max_len=MAX_SEQ_LEN_RO, ro_repeat=10, ro_long_concat_prob=0.5)
+    long_seen = [len(ds_ro_l[i][0]) for i in range(len(ds_ro_l))]
+    assert max(long_seen) >= 55 and max(long_seen) <= MAX_SEQ_LEN_RO, f"RO long concat failed: max={max(long_seen)}"
+
+    # Verify stratified slice includes both clean and noisy categories
+    fake_gold = (
+        [{"category": "clean", "src": f"c{i}", "tgt": f"c{i}"} for i in range(50)]
+        + [{"category": "omit", "src": f"o{i}", "tgt": f"oo{i}"} for i in range(30)]
+        + [{"category": "swap", "src": f"s{i}", "tgt": f"ss{i}"} for i in range(30)]
+    )
+    strat = _stratified_gold_slice(fake_gold, n=60)
+    assert len(strat) == 60
+    assert sum(1 for x in strat if x["src"] != x["tgt"]) >= 30, "Stratified slice missing noisy items!"
+
+    # Verify multi-chunk batched inference parity on `device` (guards against MPS non_blocking UAF!)
+    chunk_items = [("", f"watasihagenki{i}") for i in range(96)]
+    model_cpu = QwertyTypoV4Model(d_model=64, n_heads=4, num_layers=2, d_ff=128, dropout=0.0, task="unified")
+    model_cpu.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
+    model_cpu.eval()
+    preds_dev = predict_qwerty_batch(model, chunk_items, mode="ro", device=device, batch_size=16, use_bf16=use_bf16, max_passes=1)
+    preds_cpu = predict_qwerty_batch(model_cpu, chunk_items, mode="ro", device=torch.device("cpu"), batch_size=16, use_bf16=False, max_passes=1)
+    assert preds_dev == preds_cpu, f"Multi-chunk {device} vs CPU parity mismatch!"
+    del model_cpu
+
+    # Verify ModelEMA update/swap/restore & WeakReference zero-leak
+    ema = ModelEMA(model, decay=0.9)
+    ema.update(model)
+    bak = ema.swap_into(model)
+    ModelEMA.restore_from(model, bak)
+    ref_ema = weakref.ref(ema)
+    ref_ds_en_c, ref_ds_ro_l = weakref.ref(ds_en_c), weakref.ref(ds_ro_l)
+    del ema, bak, ds_en_c, ds_ro_l, long_data
+    gc.collect()
+    assert ref_ema() is None and ref_ds_en_c() is None and ref_ds_ro_l() is None, "Memory leak in EMA or Dataset!"
+    print(f"[7] Pilot v2 regressions (sinusoidal cos={cos_sim:.4f}, decoupled dp, RO long max={max(long_seen)}, multi-chunk {device} parity, EMA WeakRef): PASSED")
+
+    # [8] WeakReference check on unified QwertyTypoV4Model
     ref_model = weakref.ref(model)
     del model, logits, loss, inp, mask, labels
     gc.collect()
     assert ref_model() is None, "Memory leak: QwertyTypoV4Model was not garbage-collected!"
-    print("[7] WeakReference memory-leak regression checks (Model & KTV4 runner & Dataset): PASSED")
+    print("[8] WeakReference memory-leak regression checks (Model & KTV4 runner & Dataset & EMA): PASSED")
 
     print("\nALL TRAINING & KTV4 UNIT CHECKS PASSED.")
 
