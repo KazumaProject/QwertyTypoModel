@@ -33,9 +33,12 @@ from .model import (
     resolve_decoder_params,
     safe_encode_input,
 )
+from .noise import _inject_single_insertion, _inject_single_omission, _inject_single_substitution, _inject_single_transposition
 from .romaji import kana_to_romaji, romaji_to_kana
+from .runtime_decoder import decode_en_production, decode_ro_production
 from .vocab import (
     CHAR_TO_ID,
+    MAX_RO_INPUT_LEN,
     PAD_TOKEN,
     VALID_TASKS,
     decompose_to_passes,
@@ -545,6 +548,279 @@ def evaluate_cases_ktv4_int8(
             cur = nxt + cur[len(clipped) :]
         preds.append(cur)
     return compute_typo_metrics(cases, preds, is_romaji=(mode == "ro"))
+
+
+@torch.no_grad()
+def evaluate_cases_production_pytorch(
+    model: QwertyTypoV4Model,
+    cases: Sequence[dict[str, Any]],
+    *,
+    mode: str,
+    device: torch.device,
+    decoder_params: Optional[dict[str, float]] = None,
+    clean_en_vocab: Optional[frozenset[str]] = None,
+    en_prefix_set: Optional[frozenset[str]] = None,
+    max_passes: int = 2,
+    max_k: int = 3,
+    batch_size: int = 256,
+    use_bf16: bool = False,
+) -> dict[str, Any]:
+    """Evaluate using the exact Production Runtime Decoder (EN Lexicon-Gated / RO 2-Tier + Top-K Candidates)."""
+    if mode == "en" and clean_en_vocab is None:
+        raise ValueError("clean_en_vocab is required for EN production decoder evaluation")
+    model.eval()
+    pad_id = CHAR_TO_ID[PAD_TOKEN]
+    n = len(cases)
+    auto_preds = [str(c["src"]) for c in cases]
+    ctxs = [str(c.get("left_ctx") or "") for c in cases]
+    cand_lists: list[list[str]] = [[] for _ in range(n)]
+    tier_counts: Counter[str] = Counter()
+
+    active_indices = list(range(n))
+    for pass_idx in range(max_passes):
+        if not active_indices:
+            break
+        next_active: list[int] = []
+        for start in range(0, len(active_indices), batch_size):
+            batch_idxs = active_indices[start : start + batch_size]
+            encoded = [safe_encode_input(mode, ctxs[i], auto_preds[i], max_len=model.max_len) for i in batch_idxs]
+            max_t = max(len(ids) for ids, _, _ in encoded)
+            inp = torch.full((len(batch_idxs), max_t), pad_id, dtype=torch.long)
+            mask = torch.zeros((len(batch_idxs), max_t), dtype=torch.long)
+            for row_i, (ids, _, _) in enumerate(encoded):
+                inp[row_i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
+                mask[row_i, : len(ids)] = 1
+            inp = inp.to(device)
+            mask = mask.to(device)
+            if use_bf16 and device.type in ("cuda", "mps"):
+                with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+                    logits = model(inp, mask)
+            else:
+                logits = model(inp, mask)
+            logits_np = logits.float().cpu().numpy()
+
+            for row_i, orig_idx in enumerate(batch_idxs):
+                _, edit_off, clipped = encoded[row_i]
+                tail = auto_preds[orig_idx][len(clipped) :]
+                edit_logits = logits_np[row_i, edit_off : edit_off + len(clipped) + 1]
+                if mode == "en":
+                    assert clean_en_vocab is not None
+                    res = decode_en_production(
+                        clipped,
+                        edit_logits,
+                        clean_en_vocab=clean_en_vocab,
+                        en_prefix_set=en_prefix_set,
+                        decoder_params=decoder_params,
+                        max_k=max_k,
+                    )
+                else:
+                    res = decode_ro_production(
+                        clipped,
+                        edit_logits,
+                        decoder_params=decoder_params,
+                        max_k=max_k,
+                    )
+                if pass_idx == 0:
+                    tier_counts[res.tier] += 1
+                    cand_lists[orig_idx] = [c + tail for c in res.candidates]
+                elif res.changed:
+                    # Merge 2nd-pass refined primary into candidates list
+                    refined = res.auto_correct + tail
+                    cur_cands = cand_lists[orig_idx]
+                    if refined not in cur_cands:
+                        cur_cands.insert(0, refined)
+                        del cur_cands[max_k:]
+                if res.changed:
+                    auto_preds[orig_idx] = res.auto_correct + tail
+                    next_active.append(orig_idx)
+        active_indices = next_active
+
+    metrics = compute_typo_metrics(cases, auto_preds, topk_preds=cand_lists, is_romaji=(mode == "ro"))
+    metrics["tier_counts"] = dict(tier_counts)
+    return metrics
+
+
+def fetch_jwtdv2_ro_test_cases(
+    *,
+    max_noisy: int = 800,
+    max_clean: int = 500,
+) -> list[dict[str, Any]]:
+    """Extract genuine in-word real-human pure-kana typo cases + clean controls from `hpprc/JWTDv2` test.
+
+    Strictly filters out pure boundary prefix/suffix edits (`korerano -> hakorerano`, missing particles)
+    so only genuine internal typing slips (sub / ins / del / swap) are evaluated across Hepburn/Kunrei/Mixed.
+    EVAL-ONLY (CC-BY-SA 3.0; never used in training!).
+    """
+    from huggingface_hub import hf_hub_download
+
+    re_kana_only = re.compile(r"^[ぁ-ゖァ-ヶー]+$")
+    re_kana_runs = re.compile(r"[ぁ-ゖァ-ヶー]{4,28}")
+    allowed_cats = {"substitution", "insertion_a", "deletion", "transposition"}
+
+    with tempfile.TemporaryDirectory(prefix="sumire_jwtdv2_") as td:
+        p = hf_hub_download("hpprc/JWTDv2", repo_type="dataset", filename="data/test-00000-of-00001.parquet", local_dir=td)
+        tbl = pq.read_table(p, columns=["pre_text", "post_text", "diffs"])
+        rows = tbl.to_pylist()
+
+    noisy: list[dict[str, Any]] = []
+    clean: list[dict[str, Any]] = []
+    seen_noisy: set[str] = set()
+    seen_clean: set[str] = set()
+    profiles = ("hepburn", "kunrei", "mixed")
+
+    for row_idx, r in enumerate(rows):
+        pre = str(r.get("pre_text") or "")
+        post = str(r.get("post_text") or "")
+        diffs = r.get("diffs") or []
+        if len(diffs) == 1 and len(noisy) < max_noisy:
+            d = diffs[0]
+            cat = str(d.get("category") or "")
+            if cat in allowed_cats:
+                lcp = 0
+                lim = min(len(pre), len(post))
+                while lcp < lim and pre[lcp] == post[lcp]:
+                    lcp += 1
+                lcs = 0
+                while lcs < lim - lcp and pre[len(pre) - 1 - lcs] == post[len(post) - 1 - lcs]:
+                    lcs += 1
+                s = lcp
+                while s > 0 and re_kana_only.match(pre[s - 1]):
+                    s -= 1
+                e_pre = len(pre) - lcs
+                e_post = len(post) - lcs
+                while e_pre < len(pre) and e_post < len(post) and pre[e_pre] == post[e_post] and re_kana_only.match(pre[e_pre]):
+                    e_pre += 1
+                    e_post += 1
+                w_pre = katakana_to_hiragana(pre[s:e_pre])
+                w_post = katakana_to_hiragana(post[s:e_post])
+                # Keep genuine IN-WORD slips only (exclude pure leading/trailing additions/drops like missing particle!)
+                is_boundary_affix = w_post.startswith(w_pre) or w_post.endswith(w_pre) or w_pre.startswith(w_post) or w_pre.endswith(w_post)
+                if (
+                    4 <= len(w_pre) <= 32
+                    and 4 <= len(w_post) <= 32
+                    and re_kana_only.match(w_pre)
+                    and re_kana_only.match(w_post)
+                    and w_pre != w_post
+                    and not is_boundary_affix
+                ):
+                    prof = profiles[row_idx % len(profiles)]
+                    rp = kana_to_romaji(w_pre, profile=prof)
+                    rq = kana_to_romaji(w_post, profile=prof)
+                    if (
+                        rp and rq and rp != rq
+                        and len(rp) <= MAX_RO_INPUT_LEN - 2
+                        and len(rq) <= MAX_RO_INPUT_LEN - 2
+                        and romaji_to_kana(rp) == w_pre
+                        and romaji_to_kana(rq) == w_post
+                        and decompose_to_passes(rp, rq, max_passes=2) is not None
+                        and rp not in seen_noisy
+                    ):
+                        seen_noisy.add(rp)
+                        noisy.append(
+                            {
+                                "mode": "ro",
+                                "category": f"jwtdv2_{cat}_{prof}",
+                                "left_ctx": "",
+                                "src": rp,
+                                "tgt": rq,
+                            }
+                        )
+        if len(clean) < max_clean:
+            for run in re_kana_runs.findall(post):
+                hr = katakana_to_hiragana(run)
+                if not re_kana_only.match(hr):
+                    continue
+                prof = profiles[len(clean) % len(profiles)]
+                rc = kana_to_romaji(hr, profile=prof)
+                if rc and 4 <= len(rc) <= MAX_RO_INPUT_LEN - 2 and romaji_to_kana(rc) == hr and rc not in seen_clean and rc not in seen_noisy:
+                    seen_clean.add(rc)
+                    clean.append(
+                        {
+                            "mode": "ro",
+                            "category": f"jwtdv2_clean_{prof}",
+                            "left_ctx": "",
+                            "src": rc,
+                            "tgt": rc,
+                        }
+                    )
+                    break
+
+    return noisy + clean
+
+
+def fetch_clean_v2_ro_phone_test_cases(
+    *,
+    hf_repo: str = "KazumaNaka/sumire-qwerty-typo-clean-v2",
+    token: Optional[str] = None,
+    max_samples: int = 500,
+    seed: int = 20261230,
+) -> list[dict[str, Any]]:
+    """Build deterministic empirical-touch-slip RO stress benchmark from strictly held-out
+    `clean-v2/data/test_sealed/part-00000.parquet` (Japanese rows, zero training overlap!).
+    """
+    import random
+    from huggingface_hub import hf_hub_download
+
+    re_kana_ok = re.compile(r"^[ぁ-ゖー]{5,32}$")
+    with tempfile.TemporaryDirectory(prefix="sumire_c2_ro_") as td:
+        p = hf_hub_download(hf_repo, repo_type="dataset", filename="data/test_sealed/part-00000.parquet", local_dir=td, token=token)
+        tbl = pq.read_table(p, columns=["text", "lang"])
+        rows = tbl.to_pylist()
+
+    rng = random.Random(seed)
+    kana_pool: list[str] = []
+    seen_k: set[str] = set()
+    for r in rows:
+        if r.get("lang") != "ja":
+            continue
+        ts = str(r.get("text") or "").strip()
+        if not ts:
+            continue
+        h = katakana_to_hiragana(ts)
+        if re_kana_ok.match(h) and h not in seen_k:
+            seen_k.add(h)
+            kana_pool.append(h)
+        elif ts.isascii() and ts.isalpha() and 6 <= len(ts) <= 50:
+            rk = romaji_to_kana(ts.lower())
+            if re_kana_ok.match(rk) and rk not in seen_k:
+                seen_k.add(rk)
+                kana_pool.append(rk)
+
+    rng.shuffle(kana_pool)
+    profiles = ("hepburn", "kunrei", "mixed")
+    out: list[dict[str, Any]] = []
+    n_noisy_tgt = max_samples // 2
+    n_clean_tgt = max_samples - n_noisy_tgt
+    noisy_n = clean_n = 0
+    for idx, kana in enumerate(kana_pool):
+        if noisy_n >= n_noisy_tgt and clean_n >= n_clean_tgt:
+            break
+        prof = profiles[idx % len(profiles)]
+        clean_ro = kana_to_romaji(kana, profile=prof)
+        if not clean_ro or len(clean_ro) < 6 or len(clean_ro) > MAX_RO_INPUT_LEN - 2 or romaji_to_kana(clean_ro) != kana:
+            continue
+        if noisy_n < n_noisy_tgt:
+            op = noisy_n % 4
+            if op == 0:
+                cand = _inject_single_substitution(clean_ro, rng)
+                cat = "phone_sub_2d"
+            elif op == 1:
+                cand = _inject_single_transposition(clean_ro, rng)
+                cat = "phone_swap"
+            elif op == 2:
+                cand = _inject_single_omission(clean_ro, rng, is_romaji=True, allow_trailing=False)
+                cat = "phone_omit"
+            else:
+                cand = _inject_single_insertion(clean_ro, rng, is_romaji=True)
+                cat = "phone_ins"
+            if cand and cand != clean_ro and romaji_to_kana(cand) != kana and decompose_to_passes(cand, clean_ro, max_passes=2) is not None:
+                out.append({"mode": "ro", "category": cat, "left_ctx": "", "src": cand, "tgt": clean_ro})
+                noisy_n += 1
+                continue
+        if clean_n < n_clean_tgt:
+            out.append({"mode": "ro", "category": f"clean_{prof}", "left_ctx": "", "src": clean_ro, "tgt": clean_ro})
+            clean_n += 1
+    return out
 
 
 def fetch_jfleg_test_cases(

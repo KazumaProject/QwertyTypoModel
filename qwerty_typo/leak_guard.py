@@ -74,7 +74,7 @@ class LeakAuditSummary:
 class EvalLeakGuard:
     """Exact + N-gram + Input-Level Runtime Generated-Sample blocker ensuring 0.000% contamination."""
 
-    def __init__(self, en_ngram_n: int = 5, ja_ngram_n: int = 12) -> None:
+    def __init__(self, en_ngram_n: int = 4, ja_ngram_n: int = 12) -> None:
         self.en_ngram_n = en_ngram_n
         self.ja_ngram_n = ja_ngram_n
         self._en_exact: set[bytes] = set()
@@ -97,7 +97,9 @@ class EvalLeakGuard:
     def register_en_eval_texts(self, texts: Iterable[str]) -> int:
         added = 0
         for t in texts:
-            norm = " ".join(t.lower().strip().split())
+            norm = " ".join(
+                "".join(ch if ("a" <= ch <= "z" or "0" <= ch <= "9" or ch in "' -") else " " for ch in t.lower()).split()
+            )
             if not norm:
                 continue
             self._en_exact.add(_sha16(norm))
@@ -292,6 +294,16 @@ class EvalLeakGuard:
             return True
         return False
 
+    def register_external_eval_in_memory(
+        self,
+        en_texts: Iterable[str] = (),
+        ro_kana: Iterable[str] = (),
+    ) -> tuple[int, int]:
+        """Register in-memory external eval EN texts and RO kana phrases (zero temp files needed)."""
+        en_added = self.register_en_eval_texts(en_texts)
+        ro_added = self.register_ro_eval_kana(ro_kana)
+        return en_added, ro_added
+
     def register_external_eval_file(self, path: str | Path, mode: str) -> int:
         """Load optional external eval benchmark file (.jsonl or .txt) into LeakGuard."""
         p = Path(path)
@@ -334,11 +346,21 @@ def build_eval_leak_guard(
     val_ro_rows: list[dict[str, Any]] | None = None,
     external_en_files: Iterable[str | Path] = (),
     external_ro_files: Iterable[str | Path] = (),
+    external_en_texts: Iterable[str] = (),
+    external_ro_kana: Iterable[str] = (),
+    exclude_gold: bool = True,
 ) -> EvalLeakGuard:
-    """Single-source-of-truth builder registering ALL 300 Gold EN + ALL 300 Gold RO + Val + External evals."""
+    """Single-source-of-truth leak guard builder.
+
+    - `exclude_gold=True` (legacy `strict_gold` mode): blocks ALL 300 Gold EN + ALL 300 Gold RO + Val + External evals.
+    - `exclude_gold=False` (`v2` `external` policy): keeps everyday core vocabulary (`ありがとう`, `hello`, `because`,
+      etc.) learnable in training while STRICTLY isolating ALL Val splits + ALL external/sealed test splits
+      (JFLEG, `real_keystrokes/test_sealed`, `clean-v2 test_sealed`, `JWTDv2 test`).
+    """
     guard = EvalLeakGuard()
-    guard.register_en_eval_triples((g["left_ctx"], g["src"], g["tgt"]) for g in gold_en)
-    guard.register_ro_eval_pairs((g["src"], g["tgt"]) for g in gold_ro)
+    if exclude_gold:
+        guard.register_en_eval_triples((g["left_ctx"], g["src"], g["tgt"]) for g in gold_en)
+        guard.register_ro_eval_pairs((g["src"], g["tgt"]) for g in gold_ro)
     if val_en_rows:
         guard.register_en_eval_pairs(
             (r.get("left_ctx", ""), r.get("word") or r["tgt"])
@@ -346,6 +368,8 @@ def build_eval_leak_guard(
         )
     if val_ro_rows:
         guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows if "kana" in r)
+    if external_en_texts or external_ro_kana:
+        guard.register_external_eval_in_memory(en_texts=external_en_texts, ro_kana=external_ro_kana)
     for fp in external_en_files:
         guard.register_external_eval_file(fp, mode="en")
     for fp in external_ro_files:

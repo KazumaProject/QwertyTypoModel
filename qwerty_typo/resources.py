@@ -218,6 +218,113 @@ JA_GUARD_TEMPLATES: tuple[str, ...] = (
     "{place}でらんちをたべる",
 )
 
+# CC0 curated Japanese colloquial contractions, loanword compounds, and everyday core phrases
+# (STRICTLY generic Japanese — zero AJIMEE / Anthy sentences!).
+# Format: (kana, is_guard) where is_guard=True keeps mostly Clean ($KEEP) and is_guard=False
+# trains BOTH Clean and realistic typo correction.
+def _build_ja_colloquial_and_loanword_guards() -> tuple[tuple[str, bool], ...]:
+    out: list[tuple[str, bool]] = []
+    # 1. Colloquial verb/auxiliary contractions (`〜とく`, `〜ちゃう`, `〜じゃ`, `〜てる`, `〜なきゃ`, `〜って`)
+    colloquial_stems = (
+        ("たべ", "たべとく", "たべとけば", "たべといた", "たべちゃう", "たべちゃった", "たべちゃ", "たべてる", "たべなきゃ"),
+        ("み", "みとく", "みとけば", "みといた", "みちゃう", "みちゃった", "みちゃ", "みてる", "みなきゃ"),
+        ("いっ", "いっとく", "いっとけば", "いっといた", "いっちゃう", "いっちゃった", "いってて", "いってる", "いかなきゃ"),
+        ("き", "きとく", "きとけば", "きといた", "きちゃう", "きちゃった", "きてる", "きかなきゃ", "きいとく"),
+        ("やっ", "やっとく", "やっとけば", "やっといた", "やっちゃう", "やっちゃった", "やっちゃ", "やってる", "やらなきゃ"),
+        ("かい", "かいとく", "かいとけば", "かいといた", "かいちゃう", "かいちゃった", "かいてる", "かわなきゃ", "かかなきゃ"),
+        ("よん", "よんどく", "よんどけば", "よんどいた", "よんじゃう", "よんじゃった", "よんでる", "よまなきゃ", "よみとく"),
+        ("おい", "おいとく", "おいとけば", "おいといた", "おいてる", "おかなきゃ", "もってく", "もっていとく"),
+        ("きい", "きいとく", "きいとけば", "きいといた", "きいてる", "きけなきゃ", "いっとく", "いっとけば"),
+        ("し", "しとく", "しとけば", "しといた", "しちゃう", "しちゃった", "しちゃ", "してる", "しなきゃ"),
+        ("おぼえ", "おぼえとく", "おぼえとけば", "おぼえといた", "おぼえてる", "おぼえなきゃ"),
+        ("まとめ", "まとめとく", "まとめとけば", "まとめといた", "まとめてる", "まとめなきゃ"),
+        ("しらべ", "しらべとく", "しらべとけば", "しらべといた", "しらべてる", "しらべなきゃ"),
+        ("つかっ", "つかいとく", "つかいとけば", "つかっちゃう", "つかっちゃった", "つかってる", "つかわなきゃ"),
+        ("のん", "のんどく", "のんどけば", "のんじゃう", "のんじゃった", "のんでる", "のまなきゃ"),
+        ("みせ", "みせとく", "みせとけば", "みせちゃう", "みせちゃった", "みせてる", "みせなきゃ"),
+    )
+    tail_wrappers = ("", "よ", "ね", "から", "かな", "だよね", "って", "ってば", "んだけど", "のに")
+    for group in colloquial_stems:
+        for form in group[1:]:
+            for tw in ("", "よ", "ね", "から", "かな", "だよね", "ってば"):
+                cand = form + tw
+                if 3 <= len(cand) <= 30:
+                    out.append((cand, True))
+    # Additional colloquial `〜じゃ` / `〜ちゃ` / `〜てく` endings
+    for stem in (
+        "それじゃ", "これじゃ", "あれじゃ", "いまじゃ", "ここじゃ", "そこじゃ", "むりじゃ", "だめじゃ",
+        "そうじゃ", "ほんとじゃ", "やめとけば", "かえっとく", "つたえとく", "おくっとく", "いれとく",
+        "あけとく", "しめとく", "けしとく", "のこしておく", "のこっとく", "まってとく",
+        "わすれちゃう", "おとしちゃう", "まちがえちゃう", "こわれちゃう", "なくなっちゃう", "きえちゃう",
+    ):
+        for tw in tail_wrappers[:4]:
+            cand = stem + tw
+            if 3 <= len(cand) <= 30:
+                out.append((cand, True))
+
+    # 2. Common katakana loanwords & tech/media compounds (rendered in hiragana + prolonged mark)
+    loanwords = (
+        "でーた", "でざいん", "しすてむ", "さーびす", "めとろ", "ぜーた", "あるふぁ", "べーた",
+        "がんま", "ぷろじぇくと", "さーばー", "くらうど", "あぷり", "すまほ", "ぱそこん", "あにめ",
+        "げーむ", "かふぇ", "ほてる", "かめら", "てれび", "らーめん", "こーひー", "きーぼーど",
+        "ねっとわーく", "せきゅりてぃ", "あぷでーと", "だうんろーど", "あっぷろーど", "いんすとーる",
+        "ばってりー", "すとれーじ", "めもりー", "ぷろぐらむ", "こーでぃんぐ", "でばっぐ", "れびゅー",
+        "すけじゅーる", "きゃんせる", "みーてぃんぐ", "ぷれぜん", "あんけーと", "めんてなんす",
+        "くーぽん", "きゃんぺーん", "いべんと", "ちけっと", "れすとらん", "めにゅー", "ちょこれーと",
+    )
+    loan_frames = (
+        "{w}",
+        "{w}です",
+        "{w}の",
+        "{w}をみる",
+        "{w}をつかう",
+        "{w}をかくにんする",
+        "{w}がべんりです",
+        "あたらしい{w}",
+        "この{w}はいい",
+    )
+    for lw in loanwords:
+        for fr in loan_frames:
+            cand = fr.format(w=lw)
+            if 3 <= len(cand) <= 32:
+                # Non-empty phrase forms train clean+guard; keep standalone & short compounds guarded
+                out.append((cand, True))
+
+    # 3. Standalone everyday Japanese greetings & high-frequency phrases (is_guard=False so BOTH clean & typo are learned!)
+    everyday = (
+        "ありがとう", "ありがとうございます", "ありがとうございました",
+        "おはよう", "おはようございます", "こんにちは", "こんばんは",
+        "すみません", "すいません", "ごめんなさい", "おつかれさま", "おつかれさまです", "おつかれさまでした",
+        "よろしく", "よろしくお願いします", "よろしくおねがいします", "よろしくおねがいいたします",
+        "だいじょうぶ", "だいじょうぶです", "だいじょうぶかな",
+        "きょうは", "きょうの", "きのう", "きのうは", "きのうの", "あした", "あしたは", "あしたの", "あさって",
+        "わたし", "わたしは", "わたしの", "わたしたち",
+        "ほんとう", "ほんとうに", "ほんとうですか",
+        "うちあわせ", "うちあわせです", "かくにん", "かくにんします", "かくにんしました", "かくにんおねがいします",
+        "りょうかい", "りょうかいしました", "しょうちしました", "れんらくします", "れんらくください",
+        "かわいい", "かわいいね", "おいしい", "おいしいね", "たのしい", "たのしいね",
+        "むずかしい", "おもしろい", "あたらしい", "すばらしい", "うれしい", "いそがしい",
+        "すけじゅーる", "きゃんせる", "しゅっちょう", "きんようび", "にちようび", "げつようび",
+        "かようび", "すいようび", "もくようび", "どようび",
+        "すまほ", "あぷり", "ぱそこん", "こーひー", "らーめん", "きーぼーど", "めっせーじ",
+        "でんしゃ", "しんかんせん", "かいしゃ", "がっこう", "ともだち", "かぞく", "しごと", "てんき",
+        "おねがいします", "おねがいいたします", "おせわになります", "しつれいします", "しつれいいたします",
+        "まってます", "まってください", "いってきます", "ただいま", "おかえり", "おやすみなさい",
+    )
+    for ev in everyday:
+        if 3 <= len(ev) <= 32:
+            out.append((ev, False))
+
+    # Deduplicate preserving first occurrence (guard entries first, except everyday overrides to False)
+    dedup: dict[str, bool] = {}
+    for kana, is_g in out:
+        if kana not in dedup or not is_g:
+            dedup[kana] = is_g
+    return tuple(dedup.items())
+
+
+JA_COLLOQUIAL_AND_LOANWORD_GUARDS: tuple[tuple[str, bool], ...] = _build_ja_colloquial_and_loanword_guards()
+
 
 # Strict whitelist for 1-2 character English targets (eliminates ~380 junk 2-letter SCOWL
 # abbreviations like `fi`, `fo`, `ni`, `mo`, `ta`, `ro`, `di`, `sa`, `tr`, `te`, `st`, `de`

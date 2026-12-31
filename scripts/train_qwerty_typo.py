@@ -49,12 +49,16 @@ from qwerty_typo.dataset import (
     build_deterministic_val_cases,
     collate_qwerty_batch,
     load_corpus_split,
+    load_real_en_keystroke_train_samples,
 )
 from qwerty_typo.evaluator import (
     build_clean_safety_suite,
     evaluate_cases_ktv4_int8,
+    evaluate_cases_production_pytorch,
     evaluate_cases_pytorch,
+    fetch_clean_v2_ro_phone_test_cases,
     fetch_jfleg_test_cases,
+    fetch_jwtdv2_ro_test_cases,
     fetch_real_phone_en_test_cases,
     load_custom_eval_jsonl,
     load_official_ajimee_splits,
@@ -427,6 +431,8 @@ def main() -> None:
     p.add_argument("--ema-decay", type=float, default=0.998, help="EMA shadow weight decay (0.0 disables)")
     p.add_argument("--ro-long-concat-prob", type=float, default=0.10, help="Dynamic long RO concat slot fraction")
     p.add_argument("--en-contraction-repeat", type=int, default=3, help="Upsampling factor for EN contractions")
+    p.add_argument("--real-keystrokes-repo", type=str, default="AUTO", help="HF repo with real_keystrokes/train.parquet (AUTO -> clean-v2 when online EN; '' disables)")
+    p.add_argument("--real-en-repeat", type=int, default=12, help="Upsampling factor for disjoint real human EN keystroke samples")
     p.add_argument("--label-smoothing", type=float, default=0.005)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
@@ -442,6 +448,8 @@ def main() -> None:
     p.add_argument("--verify-grad-flow", action="store_true", help="Assert non-zero finite gradients on all trainable params")
     p.add_argument("--skip-jfleg", action="store_true", help="Skip downloading public JFLEG test benchmark")
     p.add_argument("--skip-real-phone-en", action="store_true", help="Skip downloading sealed real phone EN benchmark")
+    p.add_argument("--skip-jwtdv2", action="store_true", help="Skip downloading public JWTDv2 test RO benchmark")
+    p.add_argument("--skip-clean-v2-ro", action="store_true", help="Skip downloading sealed clean-v2 RO phone benchmark")
     p.add_argument("--ajimee-v2-dir", type=Path, default=None, help="Optional local official AJIMEE v1/v2 dir (eval only)")
     p.add_argument("--anthy-jsonl", type=Path, default=None, help="Optional local official Anthy jsonl (eval only)")
     p.add_argument("--ro-real-keylog-jsonl", type=Path, default=None, help="Optional real smartphone RO keylog jsonl")
@@ -472,18 +480,18 @@ def main() -> None:
         swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
             args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
         )
-        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.8
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.6
         ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
     elif task == "ro":
         lr = args.lr if args.lr > 0 else 1e-3
-        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.7
+        edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.5
         del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
-            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.7
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.5
         )
         swap_w = args.swap_loss_weight if args.swap_loss_weight > 0 else (
-            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 2.0
+            args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.8
         )
-        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 3.0
+        append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.4
         ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
     else:
         lr = args.lr if args.lr > 0 else 8e-4
@@ -544,6 +552,26 @@ def main() -> None:
             flush=True,
         )
 
+        real_en_samples = []
+        rk_repo = (
+            ("KazumaNaka/sumire-qwerty-typo-clean-v2" if args.local_corpus_dir is None else "")
+            if args.real_keystrokes_repo == "AUTO"
+            else args.real_keystrokes_repo.strip()
+        )
+        if need_en and rk_repo:
+            real_en_samples = load_real_en_keystroke_train_samples(
+                hf_repo=rk_repo,
+                clean_en_vocab=data.clean_en_vocab,
+                leak_guard=data.train_leak_guard,
+                staging_dir=tmp_staging,
+                token=hf_token,
+            )
+            print(
+                f"[DATA] Loaded {len(real_en_samples):,} participant-disjoint real human EN keystroke samples "
+                f"(repeat={args.real_en_repeat}, eff={len(real_en_samples) * args.real_en_repeat:,})",
+                flush=True,
+            )
+
         train_ds = DynamicQwertyTrainDataset(
             data,
             task=task,
@@ -551,6 +579,8 @@ def main() -> None:
             ro_repeat=ro_repeat,
             ro_long_concat_prob=args.ro_long_concat_prob,
             en_contraction_repeat=args.en_contraction_repeat,
+            real_en_samples=real_en_samples,
+            real_en_repeat=args.real_en_repeat,
             seed=args.seed,
         )
         est_lens = train_ds.estimated_lengths()
@@ -935,15 +965,27 @@ def main() -> None:
         val_ro_full: dict[str, Any] = {}
         gold_en_res: dict[str, Any] = {}
         gold_ro_res: dict[str, Any] = {}
+        gold_en_prod_res: dict[str, Any] = {}
+        gold_ro_prod_res: dict[str, Any] = {}
         safety_en_res: dict[str, Any] = {}
         safety_ro_res: dict[str, Any] = {}
+        safety_en_prod_res: dict[str, Any] = {}
+        safety_ro_prod_res: dict[str, Any] = {}
         jfleg_res: dict[str, Any] = {}
+        jfleg_prod_res: dict[str, Any] = {}
         real_phone_en_res: dict[str, Any] = {}
+        real_phone_en_prod_res: dict[str, Any] = {}
+        jwtdv2_res: dict[str, Any] = {}
+        jwtdv2_prod_res: dict[str, Any] = {}
+        clean_v2_ro_res: dict[str, Any] = {}
+        clean_v2_ro_prod_res: dict[str, Any] = {}
         official_en_res: dict[str, Any] = {}
         official_ja_res: dict[str, Any] = {}
+        official_ja_prod_res: dict[str, Any] = {}
 
         if need_en:
             assert dp_en is not None and tau_en is not None
+            en_full_prefix_set = frozenset(w[:k] for w in data.clean_en_vocab for k in range(3, len(w)))
             en_kw = dict(
                 mode="en",
                 device=device,
@@ -957,16 +999,28 @@ def main() -> None:
             )
             val_en_full = evaluate_cases_pytorch(model, val_en_cases, **en_kw)
             gold_en_res = evaluate_cases_pytorch(model, data.gold_en, **en_kw)
+            gold_en_prod_res = evaluate_cases_production_pytorch(
+                model, data.gold_en, mode="en", device=device, decoder_params=dp_en,
+                clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+            )
             safety_en_res = evaluate_cases_pytorch(model, clean_en_suite, compute_top3=False, **en_kw)
+            safety_en_prod_res = evaluate_cases_production_pytorch(
+                model, clean_en_suite, mode="en", device=device, decoder_params=dp_en,
+                clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+            )
 
             if not args.skip_jfleg:
                 try:
                     jfleg_cases = fetch_jfleg_test_cases(data.clean_en_vocab)
                     jfleg_res = evaluate_cases_pytorch(model, jfleg_cases, **en_kw)
+                    jfleg_prod_res = evaluate_cases_production_pytorch(
+                        model, jfleg_cases, mode="en", device=device, decoder_params=dp_en,
+                        clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
                     print(
-                        f"[JFLEG REAL EN] n={jfleg_res['n']} (typos={jfleg_res['noisy_total']}, clean={jfleg_res['clean_total']}) | "
-                        f"F0.5={jfleg_res['f05']*100:.2f}% P={jfleg_res['precision']*100:.2f}% R={jfleg_res['recall']*100:.2f}% "
-                        f"Top3={jfleg_res.get('top3_recall', 0)*100:.2f}% Clean={jfleg_res['clean_acc']*100:.2f}%",
+                        f"[JFLEG REAL EN] RAW F0.5={jfleg_res['f05']*100:.2f}% Clean={jfleg_res['clean_acc']*100:.2f}% | "
+                        f"PROD(+LEX) F0.5={jfleg_prod_res['f05']*100:.2f}% P={jfleg_prod_res['precision']*100:.2f}% "
+                        f"R={jfleg_prod_res['recall']*100:.2f}% Clean={jfleg_prod_res['clean_acc']*100:.2f}%",
                         flush=True,
                     )
                 except Exception as exc:
@@ -977,10 +1031,15 @@ def main() -> None:
                 try:
                     phone_cases = fetch_real_phone_en_test_cases(data.clean_en_vocab, token=hf_token)
                     real_phone_en_res = evaluate_cases_pytorch(model, phone_cases, **en_kw)
+                    real_phone_en_prod_res = evaluate_cases_production_pytorch(
+                        model, phone_cases, mode="en", device=device, decoder_params=dp_en,
+                        clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
                     print(
-                        f"[REAL PHONE EN SEALED] n={real_phone_en_res['n']} (typos={real_phone_en_res['noisy_total']}, clean={real_phone_en_res['clean_total']}) | "
-                        f"F0.5={real_phone_en_res['f05']*100:.2f}% P={real_phone_en_res['precision']*100:.2f}% R={real_phone_en_res['recall']*100:.2f}% "
-                        f"Top3={real_phone_en_res.get('top3_recall', 0)*100:.2f}% Clean={real_phone_en_res['clean_acc']*100:.2f}%",
+                        f"[REAL PHONE EN SEALED] RAW F0.5={real_phone_en_res['f05']*100:.2f}% Clean={real_phone_en_res['clean_acc']*100:.2f}% | "
+                        f"PROD(+LEX) F0.5={real_phone_en_prod_res['f05']*100:.2f}% P={real_phone_en_prod_res['precision']*100:.2f}% "
+                        f"R={real_phone_en_prod_res['recall']*100:.2f}% Top3={real_phone_en_prod_res.get('top3_recall', 0)*100:.2f}% "
+                        f"Clean={real_phone_en_prod_res['clean_acc']*100:.2f}%",
                         flush=True,
                     )
                 except Exception as exc:
@@ -1008,18 +1067,68 @@ def main() -> None:
             )
             val_ro_full = evaluate_cases_pytorch(model, val_ro_cases, **ro_kw)
             gold_ro_res = evaluate_cases_pytorch(model, data.gold_ro, **ro_kw)
+            gold_ro_prod_res = evaluate_cases_production_pytorch(
+                model, data.gold_ro, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
+            )
             safety_ro_res = evaluate_cases_pytorch(model, clean_ro_suite, compute_top3=False, **ro_kw)
+            safety_ro_prod_res = evaluate_cases_production_pytorch(
+                model, clean_ro_suite, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
+            )
+
+            if not args.skip_jwtdv2:
+                try:
+                    jw_cases = fetch_jwtdv2_ro_test_cases()
+                    jwtdv2_res = evaluate_cases_pytorch(model, jw_cases, **ro_kw)
+                    jwtdv2_prod_res = evaluate_cases_production_pytorch(
+                        model, jw_cases, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
+                    jkm = jwtdv2_prod_res["kana_metrics"]
+                    print(
+                        f"[JWTDv2 RO TEST] n={jwtdv2_res['n']} | RAW KanaF0.5={jwtdv2_res['kana_metrics']['kana_f05']*100:.2f}% | "
+                        f"PROD T1 KanaF0.5={jkm['kana_f05']*100:.2f}% T2 Top3={jwtdv2_prod_res.get('top3_recall', 0)*100:.2f}% "
+                        f"Clean={jkm['kana_clean_acc']*100:.2f}%",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    jwtdv2_res = {"error": str(exc)}
+                    print(f"[WARN] Skipped JWTDv2 RO benchmark: {exc}", flush=True)
+
+            if not args.skip_clean_v2_ro:
+                try:
+                    c2_cases = fetch_clean_v2_ro_phone_test_cases(token=hf_token)
+                    clean_v2_ro_res = evaluate_cases_pytorch(model, c2_cases, **ro_kw)
+                    clean_v2_ro_prod_res = evaluate_cases_production_pytorch(
+                        model, c2_cases, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
+                    ckm = clean_v2_ro_prod_res["kana_metrics"]
+                    print(
+                        f"[CLEAN-V2 RO PHONE SEALED] n={clean_v2_ro_res['n']} | RAW KanaF0.5={clean_v2_ro_res['kana_metrics']['kana_f05']*100:.2f}% | "
+                        f"PROD T1 KanaF0.5={ckm['kana_f05']*100:.2f}% T2 Top3={clean_v2_ro_prod_res.get('top3_recall', 0)*100:.2f}% "
+                        f"Clean={ckm['kana_clean_acc']*100:.2f}%",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    clean_v2_ro_res = {"error": str(exc)}
+                    print(f"[WARN] Skipped clean-v2 RO phone benchmark: {exc}", flush=True)
 
             if args.ajimee_v2_dir is not None:
                 for split_name, split_cases in load_official_ajimee_splits(args.ajimee_v2_dir).items():
                     if split_cases:
                         r = evaluate_cases_pytorch(model, split_cases, compute_top3=False, **ro_kw)
+                        rp = evaluate_cases_production_pytorch(
+                            model, split_cases, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
+                        )
                         official_ja_res[split_name] = strip_error_examples(r)
+                        official_ja_prod_res[split_name] = strip_error_examples(rp)
             if args.anthy_jsonl is not None:
                 anthy_cases = load_official_anthy_cases(args.anthy_jsonl)
                 if anthy_cases:
                     r = evaluate_cases_pytorch(model, anthy_cases, compute_top3=False, **ro_kw)
+                    rp = evaluate_cases_production_pytorch(
+                        model, anthy_cases, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
                     official_ja_res["anthy"] = strip_error_examples(r)
+                    official_ja_prod_res["anthy"] = strip_error_examples(rp)
             if args.ro_real_keylog_jsonl is not None and args.ro_real_keylog_jsonl.is_file():
                 keylog_cases = load_custom_eval_jsonl(args.ro_real_keylog_jsonl, mode="ro")
                 if keylog_cases:
@@ -1093,6 +1202,8 @@ def main() -> None:
             "corpus_repo": args.hf_dataset_repo,
             "corpus_prefix": args.corpus_prefix,
             "corpus_git_sha": data.manifest.get("git_sha", ""),
+            "leak_policy": str(data.manifest.get("leak_policy", "strict_gold")),
+            "real_en_samples_used": len(real_en_samples),
             "best_epoch": int(best_ckpt["epoch"]) + 1,
             "best_val_score": round(float(best_ckpt.get("best_val_score", 0.0)), 4),
             "ema_decay": args.ema_decay,
@@ -1108,13 +1219,24 @@ def main() -> None:
             "val_en_full": strip_error_examples(val_en_full) if val_en_full else {},
             "val_ro_full": strip_error_examples(val_ro_full) if val_ro_full else {},
             "gold_en_300": strip_error_examples(gold_en_res) if gold_en_res else {},
+            "gold_en_300_prod": strip_error_examples(gold_en_prod_res) if gold_en_prod_res else {},
             "gold_ro_300": strip_error_examples(gold_ro_res) if gold_ro_res else {},
+            "gold_ro_300_prod": strip_error_examples(gold_ro_prod_res) if gold_ro_prod_res else {},
             "safety_clean_en": strip_error_examples(safety_en_res) if safety_en_res else {},
+            "safety_clean_en_prod": strip_error_examples(safety_en_prod_res) if safety_en_prod_res else {},
             "safety_clean_ro": strip_error_examples(safety_ro_res) if safety_ro_res else {},
+            "safety_clean_ro_prod": strip_error_examples(safety_ro_prod_res) if safety_ro_prod_res else {},
             "jfleg_real_en": strip_error_examples(jfleg_res) if jfleg_res else {},
+            "jfleg_real_en_prod": strip_error_examples(jfleg_prod_res) if jfleg_prod_res else {},
             "real_phone_en_sealed": strip_error_examples(real_phone_en_res) if real_phone_en_res else {},
+            "real_phone_en_sealed_prod": strip_error_examples(real_phone_en_prod_res) if real_phone_en_prod_res else {},
+            "jwtdv2_ro_test": strip_error_examples(jwtdv2_res) if jwtdv2_res else {},
+            "jwtdv2_ro_test_prod": strip_error_examples(jwtdv2_prod_res) if jwtdv2_prod_res else {},
+            "clean_v2_ro_phone_sealed": strip_error_examples(clean_v2_ro_res) if clean_v2_ro_res else {},
+            "clean_v2_ro_phone_sealed_prod": strip_error_examples(clean_v2_ro_prod_res) if clean_v2_ro_prod_res else {},
             "official_en_benchmarks": official_en_res,
             "official_ja_benchmarks": official_ja_res,
+            "official_ja_benchmarks_prod": official_ja_prod_res,
             "ktv4_export": ktv4_info,
             "ktv4_int8_parity": parity_info,
             "ktv4_int8_gold_en_60": int8_gold_en_60,

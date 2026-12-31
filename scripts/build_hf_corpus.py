@@ -45,6 +45,7 @@ from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
 from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_iterables
 from qwerty_typo.resources import (
     EN_MINIMAL_PAIRS,
+    JA_COLLOQUIAL_AND_LOANWORD_GUARDS,
     JA_GUARD_TEMPLATES,
     JA_PROPER_NOUN_PLACES,
     JA_PROPER_NOUN_SURNAMES,
@@ -87,6 +88,7 @@ RE_JA_BOILERPLATE = re.compile(
 RE_JA_DUP_PARTICLE = re.compile(r"(?:にに|のの|をを|はは|がが|でで|へへ|もも)")
 _BAD_RO_END_POS = frozenset({"接頭辞", "連体詞", "接続詞"})
 _BAD_RO_START_SURFACES = frozenset({"場合", "こと", "もの", "ため", "よう", "ところ", "わけ", "はず", "つもり"})
+_ALLOWED_RO_PARTICLE_STARTS = frozenset({"を", "は", "が", "に", "で", "と", "から", "まで", "より", "ので", "のに", "とは", "へ"})
 _BAD_RO_STANDALONE_END_KANA = frozenset({"の", "を", "が", "は", "に", "で", "と", "へ", "や", "も"})
 _KATA_TO_HIRA = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
 BUNSETSU_HEAD_POS = frozenset({"名詞", "代名詞", "動詞", "形容詞", "形状詞", "副詞", "連体詞", "接続詞", "感動詞", "接頭辞"})
@@ -318,13 +320,13 @@ def _init_ja_worker() -> None:
     _WORKER_MODE = sudachipy.SplitMode.C
 
 
-def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
+def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int, bool]]:
     """Worker: convert raw Japanese texts into clean modern smartphone hiragana bunsetsu/short sentences."""
     global _WORKER_TOKENIZER, _WORKER_MODE
     if _WORKER_TOKENIZER is None:
         _init_ja_worker()
 
-    out: list[tuple[str, int]] = []
+    out: list[tuple[str, int, bool]] = []
     for raw in texts:
         if not raw or not RE_HAS_JA.search(raw):
             continue
@@ -426,18 +428,24 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                 continue
 
             # Emit natural 1..6 bunsetsu slices matching smartphone composing lengths (3..42 kana, <=78 romaji)
+            # Also emit a controlled fraction of valid particle-initial multi-bunsetsu slices (e.g. `をも〜`, `とは〜`)
+            # so the model stops hallucinating `<BOS_RO>` `$APPEND_*` edits on clause-fragment inputs!
             nb = len(bunsetsu_list)
             for start in range(nb):
                 _, start_pos, start_surf, _ = bunsetsu_list[start]
-                # Never start a composing slice with a particle, auxiliary, or bare formal noun (`ばあいは`, `こと`)
-                if start_pos in ("助詞", "助動詞", "接尾辞") or start_surf in _BAD_RO_START_SURFACES:
+                is_particle_start = (start_pos == "助詞" and start_surf in _ALLOWED_RO_PARTICLE_STARTS)
+                if start_pos in ("助動詞", "接尾辞") or start_surf in _BAD_RO_START_SURFACES:
+                    continue
+                if start_pos == "助詞" and not is_particle_start:
                     continue
                 acc = ""
                 for span in range(1, min(7, nb - start + 1)):
                     seg_yomi, _, _, end_pos = bunsetsu_list[start + span - 1]
                     acc += seg_yomi
                     kl = len(acc)
-                    if kl < 3:
+                    if kl < (6 if is_particle_start else 3):
+                        continue
+                    if is_particle_start and span < 2:
                         continue
                     if kl > 42 or kl * 2 + 4 > MAX_RO_INPUT_LEN:
                         break
@@ -453,7 +461,7 @@ def _ja_chunk_to_kana_slices(texts: list[str]) -> list[tuple[str, int]]:
                         bucket = 1
                     else:
                         bucket = 2
-                    out.append((acc, bucket))
+                    out.append((acc, bucket, is_particle_start))
     return out
 
 
@@ -567,6 +575,13 @@ def generate_en_guard_rows(
 
 def generate_ro_guard_rows(target_n: int, rng: random.Random) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    curated: list[dict[str, Any]] = []
+    for kana, is_g in JA_COLLOQUIAL_AND_LOANWORD_GUARDS:
+        if any(ch not in HIRAGANA_AND_LONG for ch in kana):
+            continue
+        kl = len(kana)
+        bucket = 0 if kl <= 6 else (1 if kl <= 15 else 2)
+        curated.append({"kana": kana, "source": SRC_RO_GUARD, "len_bucket": bucket, "is_guard": is_g})
     for tmpl in JA_GUARD_TEMPLATES:
         if "{name}" in tmpl:
             for name in JA_PROPER_NOUN_SURNAMES:
@@ -580,8 +595,90 @@ def generate_ro_guard_rows(target_n: int, rng: random.Random) -> list[dict[str, 
                 kl = len(kana)
                 bucket = 0 if kl <= 6 else (1 if kl <= 15 else 2)
                 rows.append({"kana": kana, "source": SRC_RO_GUARD, "len_bucket": bucket, "is_guard": True})
+    rng.shuffle(curated)
     rng.shuffle(rows)
-    return rows[:target_n]
+    return (curated + rows)[:target_n]
+
+
+def collect_external_eval_texts_for_leak_guard(token: Optional[str] = None) -> tuple[list[str], list[str]]:
+    """Fetch external/sealed eval texts/kana to enforce 0.000% contamination in `leak_policy='external'`.
+
+    Registers:
+      - EN: `jhu-clsp/jfleg` test sentences, `clean-v2/real_keystrokes/test_sealed.parquet` sentences,
+            `clean-v2/data/test_sealed/part-00000.parquet` EN texts.
+      - RO: `hpprc/JWTDv2` test pure-kana runs, `clean-v2/data/test_sealed/part-00000.parquet` JA kana runs.
+    NOTE: Deliberately does NOT fetch or touch official AJIMEE / Anthy benchmarks.
+    """
+    from huggingface_hub import hf_hub_download
+
+    en_texts: list[str] = []
+    ro_kana: list[str] = []
+    # Use len >= 6 so short everyday standalone words (`ありがとう`, `おはよう`, `すみません`)
+    # stay learnable while test phrases/sentences are strictly isolated.
+    re_hira = re.compile(r"[ぁ-ゖァ-ヶー]{6,}")
+
+    with tempfile.TemporaryDirectory(prefix="sumire_ext_guard_") as td:
+        p_jfleg = hf_hub_download("jhu-clsp/jfleg", repo_type="dataset", filename="data/test-00000-of-00001.parquet", local_dir=td)
+        tbl = pq.read_table(p_jfleg)
+        for s in tbl["sentence"].to_pylist():
+            if s:
+                en_texts.append(str(s))
+        for corrs in tbl["corrections"].to_pylist():
+            if isinstance(corrs, list):
+                for c in corrs:
+                    if c:
+                        en_texts.append(str(c))
+
+        p_rk = hf_hub_download(
+            "KazumaNaka/sumire-qwerty-typo-clean-v2",
+            repo_type="dataset",
+            filename="real_keystrokes/test_sealed.parquet",
+            local_dir=td,
+            token=token,
+        )
+        tbl_rk = pq.read_table(p_rk, columns=["src", "tgt"])
+        for s, t in zip(tbl_rk["src"].to_pylist(), tbl_rk["tgt"].to_pylist()):
+            if s:
+                en_texts.append(str(s))
+            if t:
+                en_texts.append(str(t))
+
+        p_c2 = hf_hub_download(
+            "KazumaNaka/sumire-qwerty-typo-clean-v2",
+            repo_type="dataset",
+            filename="data/test_sealed/part-00000.parquet",
+            local_dir=td,
+            token=token,
+        )
+        tbl_c2 = pq.read_table(p_c2, columns=["text", "lang"])
+        for txt, lang in zip(tbl_c2["text"].to_pylist(), tbl_c2["lang"].to_pylist()):
+            if not txt:
+                continue
+            ts = str(txt)
+            if lang == "en":
+                en_texts.append(ts)
+            elif lang == "ja":
+                hira = ts.translate(_KATA_TO_HIRA)
+                for run in re_hira.findall(hira):
+                    if all(ch in HIRAGANA_AND_LONG for ch in run):
+                        ro_kana.append(run)
+                if ts.isascii() and ts.isalpha() and len(ts) >= 3:
+                    rk = romaji_to_kana(ts.lower())
+                    if len(rk) >= 6 and all(ch in HIRAGANA_AND_LONG for ch in rk):
+                        ro_kana.append(rk)
+
+        p_jwtd = hf_hub_download("hpprc/JWTDv2", repo_type="dataset", filename="data/test-00000-of-00001.parquet", local_dir=td)
+        tbl_jw = pq.read_table(p_jwtd, columns=["pre_text", "post_text"])
+        for pre, post in zip(tbl_jw["pre_text"].to_pylist(), tbl_jw["post_text"].to_pylist()):
+            for raw_t in (pre, post):
+                if not raw_t:
+                    continue
+                hira = str(raw_t).translate(_KATA_TO_HIRA)
+                for run in re_hira.findall(hira):
+                    if all(ch in HIRAGANA_AND_LONG for ch in run):
+                        ro_kana.append(run)
+
+    return list(dict.fromkeys(en_texts)), list(dict.fromkeys(ro_kana))
 
 
 # ---------------------------------------------------------------------------
@@ -878,7 +975,7 @@ def run_build(args: argparse.Namespace) -> None:
         val_ro_n = 10_000
         rank_docs = 100_000
         cap_scale = en_target / 30_000_000
-        path_prefix = args.path_prefix or "v1_15m"
+        path_prefix = args.path_prefix or "v2_15m"
     else:  # full
         en_target = 30_000_000
         ro_target = 15_000_000
@@ -900,17 +997,28 @@ def run_build(args: argparse.Namespace) -> None:
             local_stage=args.mode in ("smoke", "pilot"),
         )
 
-        # 1. Register ALL 300 Gold EN (incl. ALL 224 empty-ctx!) + ALL 300 Gold RO (incl. ALL 25 clean_prefix!)
-        #    + any optional external real-typo eval sets into LeakGuard FIRST.
+        # 1. Configure LeakGuard according to leak_policy ("external" keeps everyday words learnable;
+        #    "strict_gold" preserves legacy Gold exclusion).
         gold_dir = tmp_dir / "eval"
         gold_en_path, gold_ro_path = write_gold_benchmarks(gold_dir)
         gold_en = build_gold_en_300()
         gold_ro = build_gold_ro_300()
+        ext_en_texts: list[str] = []
+        ext_ro_kana: list[str] = []
+        if args.leak_policy == "external" and not args.offline_synth_smoke:
+            print("[LEAK-GUARD] Loading external/sealed eval splits (JFLEG, real_keystrokes/test_sealed, clean-v2 test_sealed, JWTDv2 test)...", flush=True)
+            ext_en_texts, ext_ro_kana = collect_external_eval_texts_for_leak_guard(
+                token=os.environ.get("HF_TOKEN", "").strip() or None
+            )
+            print(f"[LEAK-GUARD] Registered external eval isolation: EN_texts={len(ext_en_texts):,}, RO_kana={len(ext_ro_kana):,}", flush=True)
         leak_guard = build_eval_leak_guard(
             gold_en=gold_en,
             gold_ro=gold_ro,
             external_en_files=args.external_eval_en,
             external_ro_files=args.external_eval_ro,
+            external_en_texts=ext_en_texts,
+            external_ro_kana=ext_ro_kana,
+            exclude_gold=(args.leak_policy == "strict_gold"),
         )
         uploader.stage_file(gold_en_path, "eval/gold_en_300.jsonl", keep_local=True)
         uploader.stage_file(gold_ro_path, "eval/gold_ro_300.jsonl", keep_local=True)
@@ -1144,8 +1252,10 @@ def run_build(args: argparse.Namespace) -> None:
             # 5a. Val RO using file 0 ONLY (physically disjoint from Train files 1+!)
             val_ro_stream = _iter_hf_parquet_uris(fineweb_ja_uris[:1], "text", max_docs=50_000, skip_docs=0)
 
-            def _on_val_ro_slices(slice_list: list[tuple[str, int]]) -> bool:
-                for kana, bkt in slice_list:
+            def _on_val_ro_slices(slice_list: list[tuple[str, int, bool]]) -> bool:
+                for kana, bkt, is_ps in slice_list:
+                    if is_ps:
+                        continue
                     h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
                     if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
                         continue
@@ -1200,21 +1310,27 @@ def run_build(args: argparse.Namespace) -> None:
                 2: int(ro_target * 0.55),
             }
             bucket_counts: Counter[int] = Counter()
+            particle_start_cap = int(ro_target * 0.08)
+            particle_start_count = [0]
 
             for src_id, src_limit, doc_iter in ro_sources:
                 if ro_written + len(ro_buf) >= ro_target:
                     break
                 src_added = [0]
 
-                def _on_train_ro_slices(slice_list: list[tuple[str, int]]) -> bool:
-                    for kana, bkt in slice_list:
+                def _on_train_ro_slices(slice_list: list[tuple[str, int, bool]]) -> bool:
+                    for kana, bkt, is_ps in slice_list:
                         if bucket_counts[bkt] >= bucket_caps[bkt]:
+                            continue
+                        if is_ps and particle_start_count[0] >= particle_start_cap:
                             continue
                         h = hashlib.blake2b(kana.encode("utf-8"), digest_size=12).digest()
                         if h in ro_seen_hashes or leak_guard.is_ro_leaked(kana):
                             continue
                         ro_seen_hashes.add(h)
                         bucket_counts[bkt] += 1
+                        if is_ps:
+                            particle_start_count[0] += 1
                         ro_buf.append({"kana": kana, "source": src_id, "len_bucket": bkt, "is_guard": False})
                         src_added[0] += 1
                         if len(ro_buf) >= shard_size:
@@ -1258,6 +1374,9 @@ def run_build(args: argparse.Namespace) -> None:
             seed=args.seed,
             external_en_files=args.external_eval_en,
             external_ro_files=args.external_eval_ro,
+            external_en_texts=ext_en_texts,
+            external_ro_kana=ext_ro_kana,
+            leak_policy=args.leak_policy,
         )
         qa_report["build_meta"] = {
             "mode": args.mode,
@@ -1296,9 +1415,10 @@ def run_build(args: argparse.Namespace) -> None:
         except Exception:
             pass
         manifest = {
-            "schema_version": 2,
+            "schema_version": 3,
             "git_sha": git_sha,
             "mode": args.mode,
+            "leak_policy": args.leak_policy,
             "path_prefix": path_prefix,
             "seed": args.seed,
             "qa_all_passed": True,
@@ -1335,6 +1455,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=max(2, min(8, os.cpu_count() or 2)))
     p.add_argument("--batch-commit-size", type=int, default=8)
     p.add_argument("--overwrite", action="store_true", help="Atomically replace existing prefix ONLY AFTER QA passes")
+    p.add_argument("--leak-policy", choices=("external", "strict_gold"), default="external", help="'external' keeps everyday words learnable while isolating Val+external tests; 'strict_gold' preserves legacy Gold exclusion")
     p.add_argument("--external-eval-en", action="append", default=[], help="Optional external EN eval file (.jsonl/.txt) to block")
     p.add_argument("--external-eval-ro", action="append", default=[], help="Optional external RO eval file (.jsonl/.txt) to block")
     p.add_argument("--seed", type=int, default=42)

@@ -33,12 +33,15 @@ License: CC-BY 2.0 FR (https://tatoeba.org/)
 - SudachiPy / SudachiDict core: Apache-2.0 (Works Applications)
 - Google Mozc OSS Dictionary: BSD-3-Clause
 
-## 6. Curated Sumire Manual Wordlists & Guard Phrases
-License: CC0-1.0 / MIT (KazumaProject)
+## 6. Curated Sumire Manual Wordlists, Guard Phrases & Empirical Touch Priors
+- Curated Sumire wordlists & guard phrases: CC0-1.0 / MIT (KazumaProject)
+- `resources/empirical_qwerty_priors.json`: Derived aggregate key-confusion & omission priors from TSI UIST 2024 (CC-BY-4.0, train split only; zero raw user keystrokes, zero test-split overlap)
 
 ## 7. External Evaluation-Only Benchmarks (NEVER used in training)
 - GitHub Typo Corpus (Permissive OSS repositories)
 - JFLEG / Birkbeck / Holbrook / Aspell (Academic evaluation only)
 - Aalto 37k Mobile Keystrokes (Palin et al., MobileHCI '19 — Academic evaluation only)
+- TSI UIST 2024 `test_sealed` participant split (CC-BY-4.0 — Evaluation only, strictly disjoint participants from `train`)
+- `KazumaNaka/sumire-qwerty-typo-clean-v2` `data/test_sealed` (Evaluation only, strictly excluded from training)
 - JWTD v2 test split (CC-BY-SA 3.0 — Evaluation only, strictly excluded from training)
 - AJIMEE v1 / AJIMEE v2 / Anthy (Evaluation only, strictly excluded from training)

@@ -24,6 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from qwerty_typo.dataset import CorpusSplitData, DynamicQwertyTrainDataset
 from qwerty_typo.evaluator import compute_typo_metrics, katakana_to_hiragana
 from qwerty_typo.leak_guard import EvalLeakGuard
+from qwerty_typo.noise import NoisySample
 from qwerty_typo.model import (
     MODEL_PRESETS,
     KTV4Int8NumpyRunner,
@@ -302,6 +303,32 @@ def main() -> None:
     )
     ds_en_c = DynamicQwertyTrainDataset(long_data, task="en", max_len=MAX_SEQ_LEN_EN, en_contraction_repeat=3)
     assert len(ds_en_c) == 4, f"Expected 3x contraction upsampling (1*3 + 1 = 4), got {len(ds_en_c)}"
+    real_sp = [
+        NoisySample(
+            src="helo",
+            tgt="hello",
+            tags=["$KEEP", "$KEEP", "$KEEP", "$APPEND_l", "$KEEP"],
+            category="real_keystroke_en",
+            left_ctx="say",
+            mode="en",
+        )
+    ]
+    ds_en_real = DynamicQwertyTrainDataset(
+        long_data, task="en", max_len=MAX_SEQ_LEN_EN, en_contraction_repeat=3,
+        real_en_samples=real_sp, real_en_repeat=3,
+    )
+    assert len(ds_en_real) == 7 and len(ds_en_real.estimated_lengths()) == len(ds_en_real)
+    for i in range(len(ds_en_real)):
+        _ids, _lbls = ds_en_real[i]
+        assert len(_ids) == len(_lbls)
+    ds_uni_real = DynamicQwertyTrainDataset(
+        long_data, task="unified", max_len=MAX_SEQ_LEN, en_contraction_repeat=3,
+        ro_repeat=1, real_en_samples=real_sp, real_en_repeat=3,
+    )
+    assert len(ds_uni_real) == 10 and len(ds_uni_real.estimated_lengths()) == len(ds_uni_real)
+    for i in range(len(ds_uni_real)):
+        _ids, _lbls = ds_uni_real[i]
+        assert len(_ids) == len(_lbls)
     ds_ro_l = DynamicQwertyTrainDataset(long_data, task="ro", max_len=MAX_SEQ_LEN_RO, ro_repeat=10, ro_long_concat_prob=0.5)
     long_seen = [len(ds_ro_l[i][0]) for i in range(len(ds_ro_l))]
     assert max(long_seen) >= 55 and max(long_seen) <= MAX_SEQ_LEN_RO, f"RO long concat failed: max={max(long_seen)}"
@@ -333,9 +360,10 @@ def main() -> None:
     ModelEMA.restore_from(model, bak)
     ref_ema = weakref.ref(ema)
     ref_ds_en_c, ref_ds_ro_l = weakref.ref(ds_en_c), weakref.ref(ds_ro_l)
-    del ema, bak, ds_en_c, ds_ro_l, long_data
+    ref_ds_en_real, ref_ds_uni_real = weakref.ref(ds_en_real), weakref.ref(ds_uni_real)
+    del ema, bak, ds_en_c, ds_en_real, ds_uni_real, ds_ro_l, long_data
     gc.collect()
-    assert ref_ema() is None and ref_ds_en_c() is None and ref_ds_ro_l() is None, "Memory leak in EMA or Dataset!"
+    assert ref_ema() is None and ref_ds_en_c() is None and ref_ds_ro_l() is None and ref_ds_en_real() is None and ref_ds_uni_real() is None, "Memory leak in EMA or Dataset!"
     print(f"[7] Pilot v2 regressions (sinusoidal cos={cos_sim:.4f}, decoupled dp, RO long max={max(long_seen)}, multi-chunk {device} parity, EMA WeakRef): PASSED")
 
     # [8] WeakReference check on unified QwertyTypoV4Model

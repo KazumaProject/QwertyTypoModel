@@ -11,10 +11,12 @@ Zero external dependencies (stdlib only).
 
 from __future__ import annotations
 
+import json
 import math
 import random
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Optional
 
 from .resources import (
@@ -87,7 +89,91 @@ def _build_2d_gaussian_neighbor_table(
     return table
 
 
-QWERTY_NEIGHBORS: dict[str, list[tuple[str, float]]] = _build_2d_gaussian_neighbor_table()
+_PRIORS_PATH = Path(__file__).resolve().parent.parent / "resources" / "empirical_qwerty_priors.json"
+_ASCII_LETTERS_SET: frozenset[str] = frozenset(chr(c) for c in range(ord("a"), ord("z") + 1))
+
+
+def _load_empirical_key_confusion(priors_path: Path = _PRIORS_PATH) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
+    """Load aggregate phone/desktop QWERTY confusion priors (a..z targets only; zero spaces/punct)."""
+    if not priors_path.is_file():
+        return {}, {}
+    try:
+        raw = json.loads(priors_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, {}
+    conf = raw.get("empirical_key_confusion", {})
+    parsed: list[dict[str, dict[str, float]]] = []
+    for dev in ("phone", "desktop"):
+        dev_raw = conf.get(dev, {}) if isinstance(conf, dict) else {}
+        dev_map: dict[str, dict[str, float]] = {}
+        for src_k, items in dev_raw.items():
+            if src_k not in _ASCII_LETTERS_SET or not isinstance(items, list):
+                continue
+            filtered: dict[str, float] = {}
+            total = 0.0
+            for pair in items:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    continue
+                tgt_k, prob = str(pair[0]), float(pair[1])
+                if tgt_k in _ASCII_LETTERS_SET and tgt_k != src_k and prob > 0.0:
+                    filtered[tgt_k] = filtered.get(tgt_k, 0.0) + prob
+                    total += prob
+            if total > 0.0:
+                dev_map[src_k] = {k: v / total for k, v in filtered.items()}
+        parsed.append(dev_map)
+    return parsed[0], parsed[1]
+
+
+def _build_blended_qwerty_neighbor_table(
+    w_phone: float = 0.60,
+    w_desktop: float = 0.20,
+    w_gaussian: float = 0.20,
+) -> dict[str, list[tuple[str, float]]]:
+    """Blend empirical TSI UIST2024 smartphone/desktop touch priors with analytic 2D Gaussian.
+
+    Guarantees:
+      - Every target key for `a..z` is strictly in `a..z` and != source key (zero space/punct leaks).
+      - Probabilities per key are strictly positive and sum to 1.0.
+      - Falls back gracefully to pure 2D Gaussian for keys absent from empirical observations.
+    """
+    gauss = _build_2d_gaussian_neighbor_table()
+    emp_phone, emp_desktop = _load_empirical_key_confusion()
+    if not emp_phone and not emp_desktop:
+        return gauss
+
+    blended: dict[str, list[tuple[str, float]]] = {}
+    for ch in sorted(_ASCII_LETTERS_SET):
+        g_map = dict(gauss.get(ch, ()))
+        p_map = emp_phone.get(ch)
+        d_map = emp_desktop.get(ch)
+        wp = w_phone if p_map else 0.0
+        wd = w_desktop if d_map else 0.0
+        wg = w_gaussian if g_map else 0.0
+        wsum = wp + wd + wg
+        if wsum <= 0.0:
+            blended[ch] = gauss.get(ch, [])
+            continue
+        wp /= wsum
+        wd /= wsum
+        wg /= wsum
+        keys = set(g_map.keys()) | (set(p_map.keys()) if p_map else set()) | (set(d_map.keys()) if d_map else set())
+        merged: dict[str, float] = {}
+        for k in keys:
+            if k not in _ASCII_LETTERS_SET or k == ch:
+                continue
+            val = wp * (p_map.get(k, 0.0) if p_map else 0.0) + wd * (d_map.get(k, 0.0) if d_map else 0.0) + wg * g_map.get(k, 0.0)
+            if val > 1e-4:
+                merged[k] = val
+        tot = sum(merged.values())
+        if tot > 0.0:
+            blended[ch] = [(k, v / tot) for k, v in sorted(merged.items(), key=lambda kv: -kv[1])]
+        else:
+            blended[ch] = gauss.get(ch, [])
+    blended["-"] = list(gauss.get("-", [("p", 0.50), ("l", 0.30), ("o", 0.20)]))
+    return blended
+
+
+QWERTY_NEIGHBORS: dict[str, list[tuple[str, float]]] = _build_blended_qwerty_neighbor_table()
 
 
 def build_en_prefix_and_ambiguity_sets(
@@ -206,6 +292,21 @@ _EN_COGNITIVE_RULES: tuple[tuple[str, str], ...] = (
     ("disappear", "dissapear"),
     ("disappoint", "dissapoint"),
     ("available", "availible"),
+    ("beautiful", "beautifull"),
+    ("useful", "usefull"),
+    ("careful", "carefull"),
+    ("helpful", "helpfull"),
+    ("wonderful", "wonderfull"),
+    ("successful", "successfull"),
+    ("grammar", "grammer"),
+    ("writer", "writter"),
+    ("favorite", "favorit"),
+    ("generation", "genaration"),
+    ("immediately", "imediately"),
+    ("business", "bussines"),
+    ("restaurant", "restaraunt"),
+    ("questionnaire", "questionaire"),
+    ("questionnaire", "questionnare"),
     ("able", "ible"),
     ("ible", "able"),
     ("tion", "sion"),
@@ -404,11 +505,13 @@ def _inject_single_omission(
 
     # 2) Leading omission (<BOS> + $APPEND_* training signal)
     # For English require n >= 6 so 5-letter `_ight`/`_ound`/`_ouse` words don't collapse into 7-way collisions!
-    # For Romaji, avoid dropping polite prefix `o` (e.g. `otameshikudasai -> tameshikudasai` which is valid!)
-    # For English require n >= 6 (`_ight`/`_ound`/`_ouse`); for Romaji require n >= 8 (`ougo`/`a-bo`/`eikei`)
-    min_lead_len = 8 if is_romaji else 6
-    if n >= min_lead_len and rng.random() < 0.16:
-        if not (is_romaji and s[0] == "o"):
+    # For Romaji, tighten to n >= 10, p=0.07 and skip leading vowels/w/h to prevent `<BOS_RO>` `$APPEND_*`
+    # hallucinations on valid Japanese vowel/particle/h-initial starts (`womotonidezain`, `tohaie...`, `hashinreki`).
+    if is_romaji:
+        if n >= 10 and rng.random() < 0.07 and s[0] not in "oaiuewh":
+            return s[1:]
+    else:
+        if n >= 6 and rng.random() < 0.16:
             return s[1:]
 
     # 3) Romaji vowel drop (very common QWERTY romaji slip: arigatou -> arigtou)
@@ -778,10 +881,12 @@ def generate_ro_sample(
     if is_guard and rng.random() < 0.85:
         return _safe_ro_clean("clean_guard")
 
+    # v2 RO distribution: 35% Clean/Prefix protection (25% clean + 10% prefix)
+    # + 65% rebalanced noisy mix (sub_2d=28%, swap=15%, omit=32%, ins=13%, multi=12%).
     r = rng.random()
-    if r < 0.21:
+    if r < 0.25:
         return _safe_ro_clean("clean")
-    if r < 0.30:
+    if r < 0.35:
         # Clean Prefix (mid-typing protection, including unfinished consonant tails like `arigat`, `konn`)
         if len(clean_ro) >= 5:
             for _ in range(max_retries):
@@ -794,10 +899,10 @@ def generate_ro_sample(
 
     for _ in range(max_retries):
         nr = rng.random()
-        if nr < 0.30:
+        if nr < 0.28:
             noisy = _inject_single_substitution(clean_ro, rng)
             cat_hint = "sub_2d"
-        elif nr < 0.46:
+        elif nr < 0.43:
             noisy = _inject_single_transposition(clean_ro, rng)
             cat_hint = "swap"
         elif nr < 0.75:

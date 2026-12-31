@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Iterator
 
+import os
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
 
@@ -29,12 +30,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from qwerty_typo.qa import (
     is_valid_sha256_hex as _is_valid_sha256_hex,
     run_qa_audit_on_iterables,
     verify_manifest_entry as _verify_manifest_entry,
 )
+from build_hf_corpus import collect_external_eval_texts_for_leak_guard
 
 # Hard non-negotiable minimum floors per build mode (cannot be bypassed by a forged/missing manifest!)
 MODE_MIN_FLOORS: dict[str, dict[str, int]] = {
@@ -134,6 +138,7 @@ def main() -> None:
         manifest_files: dict[str, dict[str, Any]] = manifest.get("files", {})
         manifest_counts: dict[str, Any] = manifest.get("counts", {})
         manifest_mode = str(manifest.get("mode", ""))
+        manifest_leak_policy = str(manifest.get("leak_policy", "strict_gold"))
         mode_floors = MODE_MIN_FLOORS.get(manifest_mode, {})
 
         # Strictly require mode floor AND manifest counts (never silently relax to 1/0!)
@@ -205,6 +210,15 @@ def main() -> None:
             finally:
                 lp.unlink(missing_ok=True)
 
+        ext_en_texts: list[str] = []
+        ext_ro_kana: list[str] = []
+        if manifest_leak_policy == "external":
+            print("[AUDIT] leak_policy=external -> loading external/sealed eval sets for independent Gate 6 re-audit...", flush=True)
+            ext_en_texts, ext_ro_kana = collect_external_eval_texts_for_leak_guard(
+                token=os.environ.get("HF_TOKEN", "").strip() or None
+            )
+            print(f"[AUDIT] External eval isolation loaded: EN_texts={len(ext_en_texts):,}, RO_kana={len(ext_ro_kana):,}", flush=True)
+
         report = run_qa_audit_on_iterables(
             en_rows_iter=_stream_hf_parquet_shards(
                 args.hf_repo, en_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files,
@@ -222,6 +236,9 @@ def main() -> None:
             expected_val_ro_min=expected_val_ro_min,
             noise_sample_n=20_000,
             seed=123,
+            external_en_texts=ext_en_texts,
+            external_ro_kana=ext_ro_kana,
+            leak_policy=manifest_leak_policy,
         )
 
         manifest_ok = (

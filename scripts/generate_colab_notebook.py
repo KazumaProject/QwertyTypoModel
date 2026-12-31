@@ -65,8 +65,9 @@ import sys
 GITHUB_REPO_URL = "https://github.com/KazumaProject/QwertyTypoModel.git"
 GITHUB_BRANCH = "main"
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
-MODE = "medium"         # "medium" (10M EN + 5M RO -> "v1_15m"), "full" (30M + 15M -> "v1"), or "pilot"
-PATH_PREFIX = ""        # empty -> auto ("pilot", "v1_15m", or "v1")
+MODE = "medium"         # "medium" (10M EN + 5M RO -> "v2_15m"), "full" (30M + 15M -> "v1"), or "pilot"
+PATH_PREFIX = "v2_15m"  # explicit v2 prefix (keeps v1_15m untouched)
+LEAK_POLICY = "external" # "external" keeps everyday core words learnable while isolating Val + external/sealed tests
 OVERWRITE = False       # set True to atomically replace existing prefix ONLY AFTER 8-Gate QA passes
 WORKERS = max(2, min(8, (os.cpu_count() or 4) - 1))
 BATCH_COMMIT_SIZE = 8
@@ -204,6 +205,8 @@ try:
         "resources/ja_common_words.txt.gz",
         "resources/sumire_en_manual_words.json",
         "resources/golden_parity_cases.json",
+        "resources/empirical_qwerty_priors.json",
+        "qwerty_typo/runtime_decoder.py",
         "scripts/build_hf_corpus.py",
         "scripts/audit_hf_corpus.py",
         "NOTICE",
@@ -219,6 +222,7 @@ try:
         sys.executable,
         "scripts/build_hf_corpus.py",
         "--mode", MODE,
+        "--leak-policy", LEAK_POLICY,
         "--hf-repo", HF_DATASET_REPO,
         "--workers", str(WORKERS),
         "--batch-commit-size", str(BATCH_COMMIT_SIZE),
@@ -230,7 +234,7 @@ try:
     run_streamed(build_cmd, cwd=str(work_dir))
 
     # 7. Full-shard (100%) remote stream-audit back from HF + MANIFEST SHA-256 verification
-    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v1_15m", "full": "v1"}.get(MODE, "v1")
+    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v2_15m", "full": "v1"}.get(MODE, "v2_15m")
     run_streamed(
         [
             sys.executable,

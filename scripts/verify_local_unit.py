@@ -435,6 +435,103 @@ def main() -> None:
         f"omit EN={en_omit_n/en_tot_n*100:.1f}% RO={ro_omit_n/ro_tot_n*100:.1f}%, "
         f"multi_sigs EN={sorted(en_multi_sigs)} RO={sorted(ro_multi_sigs)}): PASSED"
     )
+
+    # [13] v2 Checks: Empirical touch priors, `leak_policy="external"`, Production Runtime Decoders + WeakRef
+    import gc
+    import weakref
+    import numpy as np
+    from qwerty_typo.noise import QWERTY_NEIGHBORS
+    from qwerty_typo.resources import JA_COLLOQUIAL_AND_LOANWORD_GUARDS
+    from qwerty_typo.runtime_decoder import (
+        EnProductionDecoder,
+        RoProductionDecoder,
+        count_broken_romaji_chars,
+        decode_en_production,
+        decode_ro_production,
+        has_broken_romaji_cluster,
+        is_valid_complete_romaji,
+    )
+
+    # (a) Blended empirical QWERTY neighbor table integrity (a..z only, sums to 1.0)
+    ascii_az = set(chr(c) for c in range(ord("a"), ord("z") + 1))
+    assert len(QWERTY_NEIGHBORS) >= 27
+    for ch in sorted(ascii_az):
+        row = QWERTY_NEIGHBORS[ch]
+        assert row, f"Empty neighbor row for {ch}"
+        tot = sum(p for _, p in row)
+        assert abs(tot - 1.0) < 1e-4, f"Neighbor probs for {ch} sum to {tot}"
+        for nb, p in row:
+            assert nb in ascii_az and nb != ch and p > 0.0, f"Invalid neighbor ({ch}->{nb}, {p})"
+
+    # (b) `leak_policy="external"` keeps everyday words learnable while blocking Val & external tests
+    ext_guard = build_eval_leak_guard(
+        gold_en=gold_en,
+        gold_ro=gold_ro,
+        val_en_rows=[{"left_ctx": "check_this", "word": "valonlytoken"}],
+        val_ro_rows=[{"kana": "てすとばりゅーよう"}],
+        external_en_texts=["This sealed external sentence must never leak."],
+        external_ro_kana=["がいぶてすとけーすのよみがな"],
+        exclude_gold=False,
+    )
+    assert not ext_guard.is_ro_leaked("ありがとう"), "Everyday RO word MUST be learnable under exclude_gold=False!"
+    assert not ext_guard.is_en_leaked("", "hello"), "Everyday EN word MUST be learnable under exclude_gold=False!"
+    assert not ext_guard.is_en_sample_leaked("wait", "untill", "until"), "Everyday EN typo MUST be learnable under exclude_gold=False!"
+    assert ext_guard.is_en_leaked("check_this", "valonlytoken"), "Val EN MUST stay blocked!"
+    assert ext_guard.is_ro_leaked("てすとばりゅーよう"), "Val RO MUST stay blocked!"
+    assert ext_guard.is_en_leaked("this_sealed_external", "sentence"), "External EN test MUST stay blocked!"
+    assert ext_guard.is_ro_leaked("がいぶてすとけーすのよみがな"), "External RO test MUST stay blocked!"
+    assert len(JA_COLLOQUIAL_AND_LOANWORD_GUARDS) >= 300
+
+    # (c) Production Runtime Decoders (EN lexicon gate + prefix guard; RO broken-cluster + 2-tier Top-3)
+    assert has_broken_romaji_cluster("arigatpu") and count_broken_romaji_chars("arigatpu") == 1
+    assert has_broken_romaji_cluster("sumimasebn") and has_broken_romaji_cluster("watasji")
+    assert not has_broken_romaji_cluster("sumimaseb"), "Trailing 'b' may be mid-typing ba/bi/bu/be/bo!"
+    assert not has_broken_romaji_cluster("arigat") and not has_broken_romaji_cluster("konn")
+    assert not has_broken_romaji_cluster("watash") and not has_broken_romaji_cluster("arigatou")
+    assert is_valid_complete_romaji("arigatou") and not is_valid_complete_romaji("arigat") and not is_valid_complete_romaji("arigatpu")
+
+    def _mk_logits(src: str, edits: dict[int, tuple[str, float]]) -> np.ndarray:
+        from qwerty_typo.vocab import TAG_TO_ID as _T2I
+        arr = np.full((len(src) + 1, len(TAG_VOCAB)), -5.0, dtype=np.float32)
+        arr[:, _T2I["$KEEP"]] = 4.0
+        for pos, (tname, val) in edits.items():
+            arr[pos, _T2I["$KEEP"]] = 0.0
+            arr[pos, _T2I[tname]] = val
+        return arr
+
+    # Real EN word MUST be kept even if model strongly wants to rewrite it!
+    r_en_keep = decode_en_production("quiet", _mk_logits("quiet", {4: ("$SWAP_NEXT", 6.0)}), clean_en_vocab=clean_vocab, en_prefix_set=pref_s)
+    assert not r_en_keep.changed and r_en_keep.auto_correct == "quiet"
+    # OOV typo rescued via lexicon filter
+    r_en_oov = decode_en_production("helko", _mk_logits("helko", {4: ("$REPLACE_l", 0.9)}), clean_en_vocab=clean_vocab, en_prefix_set=pref_s)
+    assert r_en_oov.changed and r_en_oov.auto_correct == "hello"
+    # Unambiguous contraction drop (`dont` -> `don't`) allowed
+    r_en_con = decode_en_production("dont", _mk_logits("dont", {3: ("$APPEND_'", 5.0)}), clean_en_vocab=clean_vocab, en_prefix_set=pref_s)
+    assert r_en_con.changed and r_en_con.auto_correct == "don't"
+    # RO broken cluster auto-corrects at moderate confidence; clean valid RO rejects moderate `<BOS_RO>` hallucination!
+    r_ro_brk = decode_ro_production("arigatpu", _mk_logits("arigatpu", {7: ("$REPLACE_o", 2.0)}))
+    assert r_ro_brk.changed and r_ro_brk.auto_correct == "arigatou" and r_ro_brk.tier == "tier1_broken_ro"
+    r_ro_bos_fp = decode_ro_production("womotonidezain", _mk_logits("womotonidezain", {0: ("$APPEND_s", 2.5)}))
+    assert not r_ro_bos_fp.changed and r_ro_bos_fp.auto_correct == "womotonidezain"
+    # RO Tier-2 candidate bar ALWAYS preserves original `src` and deduplicates Kana-equivalent candidates
+    r_ro_cand = decode_ro_production("arigaotu", _mk_logits("arigaotu", {6: ("$SWAP_NEXT", 1.5)}))
+    assert "arigaotu" in r_ro_cand.candidates and "arigatou" in r_ro_cand.candidates
+    assert not r_ro_cand.changed, "Valid-kana arigaotu at moderate prob should stay Tier-2 candidate, NOT force auto-replace!"
+
+    # WeakRef GC check for reusable decoder objects
+    en_dec = EnProductionDecoder(clean_vocab, pref_s)
+    ro_dec = RoProductionDecoder()
+    w_en, w_ro = weakref.ref(en_dec), weakref.ref(ro_dec)
+    assert en_dec.decode("helko", _mk_logits("helko", {4: ("$REPLACE_l", 3.0)})).auto_correct == "hello"
+    assert ro_dec.decode("arigatpu", _mk_logits("arigatpu", {7: ("$REPLACE_o", 3.0)})).auto_correct == "arigatou"
+    del en_dec, ro_dec
+    gc.collect()
+    assert w_en() is None and w_ro() is None, "Decoder object leaked via circular reference!"
+
+    # (d) Confirm zero `torch` in pure-stdlib/numpy modules
+    import sys
+    assert "torch" not in sys.modules, "verify_local_unit.py transitively imported torch!"
+    print("[13] v2 checks (empirical touch priors, leak_policy=external, EN/RO production decoders, WeakRef, zero-torch): PASSED")
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 

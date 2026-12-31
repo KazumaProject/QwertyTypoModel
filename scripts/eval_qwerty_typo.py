@@ -32,8 +32,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from qwerty_typo.evaluator import (
     evaluate_cases_ktv4_int8,
+    evaluate_cases_production_pytorch,
     evaluate_cases_pytorch,
+    fetch_clean_v2_ro_phone_test_cases,
     fetch_jfleg_test_cases,
+    fetch_jwtdv2_ro_test_cases,
     fetch_real_phone_en_test_cases,
     load_custom_eval_jsonl,
     load_official_ajimee_splits,
@@ -80,6 +83,9 @@ def main() -> None:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--skip-jfleg", action="store_true")
     p.add_argument("--skip-real-phone-en", action="store_true")
+    p.add_argument("--skip-jwtdv2", action="store_true")
+    p.add_argument("--skip-clean-v2-ro", action="store_true")
+    p.add_argument("--no-production-decoder", action="store_true", help="Skip Production Runtime Decoder metrics")
     p.add_argument("--ajimee-v2-dir", type=Path, default=None, help="Path containing legacy_v1.json, evaluation_items.json, dev.json, test.json")
     p.add_argument("--anthy-jsonl", type=Path, default=None, help="Path to anthy.jsonl")
     p.add_argument("--ro-real-keylog-jsonl", type=Path, default=None)
@@ -237,15 +243,37 @@ def main() -> None:
 
         if need_en:
             clean_en_vocab, _, _ = load_en_clean_lexicon()
+            en_prefix_set = frozenset(w[:k] for w in clean_en_vocab for k in range(3, len(w)))
             gold_en = build_gold_en_300()
             report["gold_en_300"] = strip_error_examples(_eval(gold_en, "en"))
+            if model is not None and not args.no_production_decoder:
+                report["gold_en_300_prod"] = strip_error_examples(
+                    evaluate_cases_production_pytorch(
+                        model, gold_en, mode="en", device=device, decoder_params=dp_en,
+                        clean_en_vocab=clean_en_vocab, en_prefix_set=en_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
+                )
             if not args.skip_jfleg:
                 jfleg_cases = fetch_jfleg_test_cases(clean_en_vocab)
                 report["jfleg_real_en"] = strip_error_examples(_eval(jfleg_cases, "en"))
+                if model is not None and not args.no_production_decoder:
+                    report["jfleg_real_en_prod"] = strip_error_examples(
+                        evaluate_cases_production_pytorch(
+                            model, jfleg_cases, mode="en", device=device, decoder_params=dp_en,
+                            clean_en_vocab=clean_en_vocab, en_prefix_set=en_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                        )
+                    )
             if not args.skip_real_phone_en:
                 try:
                     phone_cases = fetch_real_phone_en_test_cases(clean_en_vocab, token=hf_token)
                     report["real_phone_en_sealed"] = strip_error_examples(_eval(phone_cases, "en"))
+                    if model is not None and not args.no_production_decoder:
+                        report["real_phone_en_sealed_prod"] = strip_error_examples(
+                            evaluate_cases_production_pytorch(
+                                model, phone_cases, mode="en", device=device, decoder_params=dp_en,
+                                clean_en_vocab=clean_en_vocab, en_prefix_set=en_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                            )
+                        )
                 except Exception as exc:
                     report["real_phone_en_sealed"] = {"error": str(exc)}
             if args.en_real_keylog_jsonl is not None and args.en_real_keylog_jsonl.is_file():
@@ -254,17 +282,67 @@ def main() -> None:
         if need_ro:
             gold_ro = build_gold_ro_300()
             report["gold_ro_300"] = strip_error_examples(_eval(gold_ro, "ro"))
+            if model is not None and not args.no_production_decoder:
+                report["gold_ro_300_prod"] = strip_error_examples(
+                    evaluate_cases_production_pytorch(
+                        model, gold_ro, mode="ro", device=device, decoder_params=dp_ro,
+                        batch_size=args.batch_size, use_bf16=use_bf16,
+                    )
+                )
+            if not args.skip_jwtdv2:
+                try:
+                    jw_cases = fetch_jwtdv2_ro_test_cases()
+                    report["jwtdv2_ro_test"] = strip_error_examples(_eval(jw_cases, "ro"))
+                    if model is not None and not args.no_production_decoder:
+                        report["jwtdv2_ro_test_prod"] = strip_error_examples(
+                            evaluate_cases_production_pytorch(
+                                model, jw_cases, mode="ro", device=device, decoder_params=dp_ro,
+                                batch_size=args.batch_size, use_bf16=use_bf16,
+                            )
+                        )
+                except Exception as exc:
+                    report["jwtdv2_ro_test"] = {"error": str(exc)}
+            if not args.skip_clean_v2_ro:
+                try:
+                    c2_ro_cases = fetch_clean_v2_ro_phone_test_cases(token=hf_token)
+                    report["clean_v2_ro_phone_sealed"] = strip_error_examples(_eval(c2_ro_cases, "ro"))
+                    if model is not None and not args.no_production_decoder:
+                        report["clean_v2_ro_phone_sealed_prod"] = strip_error_examples(
+                            evaluate_cases_production_pytorch(
+                                model, c2_ro_cases, mode="ro", device=device, decoder_params=dp_ro,
+                                batch_size=args.batch_size, use_bf16=use_bf16,
+                            )
+                        )
+                except Exception as exc:
+                    report["clean_v2_ro_phone_sealed"] = {"error": str(exc)}
             official_ja: dict[str, Any] = {}
+            official_ja_prod: dict[str, Any] = {}
             if args.ajimee_v2_dir is not None:
                 for sname, scases in load_official_ajimee_splits(args.ajimee_v2_dir).items():
                     if scases:
                         official_ja[sname] = strip_error_examples(_eval(scases, "ro", compute_top3=False))
+                        if model is not None and not args.no_production_decoder:
+                            official_ja_prod[sname] = strip_error_examples(
+                                evaluate_cases_production_pytorch(
+                                    model, scases, mode="ro", device=device, decoder_params=dp_ro,
+                                    batch_size=args.batch_size, use_bf16=use_bf16,
+                                )
+                            )
             if args.anthy_jsonl is not None:
                 anthy_cases = load_official_anthy_cases(args.anthy_jsonl)
                 if anthy_cases:
                     official_ja["anthy"] = strip_error_examples(_eval(anthy_cases, "ro", compute_top3=False))
+                    if model is not None and not args.no_production_decoder:
+                        official_ja_prod["anthy"] = strip_error_examples(
+                            evaluate_cases_production_pytorch(
+                                model, anthy_cases, mode="ro", device=device, decoder_params=dp_ro,
+                                batch_size=args.batch_size, use_bf16=use_bf16,
+                            )
+                        )
             if official_ja:
                 report["official_ja_benchmarks"] = official_ja
+            if official_ja_prod:
+                report["official_ja_benchmarks_prod"] = official_ja_prod
             if args.ro_real_keylog_jsonl is not None and args.ro_real_keylog_jsonl.is_file():
                 report["real_mobile_keylog_ro"] = strip_error_examples(_eval(load_custom_eval_jsonl(args.ro_real_keylog_jsonl, "ro"), "ro"))
 

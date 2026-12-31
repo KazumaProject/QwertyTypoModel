@@ -8,8 +8,10 @@ on all 300 Gold EN + 300 Gold RO + Val rows, and supports clean deletion on exit
 
 from __future__ import annotations
 
+import difflib
 import json
 import random
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,11 +25,13 @@ from .gold_benchmark import build_gold_en_300, build_gold_ro_300
 from .leak_guard import EvalLeakGuard, build_eval_leak_guard
 from .model import safe_encode_input
 from .noise import (
+    NoisySample,
     build_en_prefix_and_ambiguity_sets,
     generate_en_sample,
     generate_ro_sample,
+    is_en_real_word_overcorrection,
 )
-from .qa import is_valid_sha256_hex, verify_manifest_entry
+from .qa import HIRAGANA_AND_LONG, is_valid_sha256_hex, verify_manifest_entry
 from .resources import (
     UNAMBIGUOUS_CONTRACTION_DROPS,
     load_en_clean_lexicon,
@@ -42,6 +46,9 @@ from .vocab import (
     TAG_TO_ID,
     VALID_TASKS,
     apply_qwerty_tags,
+    decompose_to_passes,
+    is_valid_en_word,
+    normalize_en_left_context,
 )
 
 
@@ -253,12 +260,63 @@ def load_corpus_split(
         high_freq_kana = frozenset()
         ja_valid_words = frozenset()
 
-    # Strict input-level EvalLeakGuard covering ALL active-task Gold + Val rows
+    # LeakGuard respects MANIFEST leak_policy ("external" keeps everyday words learnable
+    # while strictly isolating Val + external/sealed test splits; "strict_gold" preserves legacy Gold exclusion).
+    leak_policy = str(manifest.get("leak_policy", "strict_gold"))
+    exclude_gold = leak_policy == "strict_gold"
+    ext_en_texts: list[str] = []
+    ext_ro_kana: list[str] = []
+    if leak_policy == "external" and local_corpus_dir is None:
+        try:
+            from huggingface_hub import hf_hub_download
+            re_hira = re.compile(r"[ぁ-ゖァ-ヶー]{6,}")
+            kata_to_hira = str.maketrans({chr(c): chr(c - 0x60) for c in range(0x30A1, 0x30F7)})
+            if need_en:
+                p_jf = hf_hub_download("jhu-clsp/jfleg", repo_type="dataset", filename="data/test-00000-of-00001.parquet", local_dir=str(staging_dir))
+                tbl = pq.read_table(p_jf)
+                ext_en_texts.extend(str(s) for s in tbl["sentence"].to_pylist() if s)
+                for cs in tbl["corrections"].to_pylist():
+                    if isinstance(cs, list):
+                        ext_en_texts.extend(str(c) for c in cs if c)
+                p_rk = hf_hub_download("KazumaNaka/sumire-qwerty-typo-clean-v2", repo_type="dataset", filename="real_keystrokes/test_sealed.parquet", local_dir=str(staging_dir), token=token)
+                trk = pq.read_table(p_rk, columns=["src", "tgt"])
+                ext_en_texts.extend(str(s) for s in trk["src"].to_pylist() if s)
+                ext_en_texts.extend(str(t) for t in trk["tgt"].to_pylist() if t)
+                p_c2 = hf_hub_download("KazumaNaka/sumire-qwerty-typo-clean-v2", repo_type="dataset", filename="data/test_sealed/part-00000.parquet", local_dir=str(staging_dir), token=token)
+                tc2 = pq.read_table(p_c2, columns=["text", "lang"])
+                ext_en_texts.extend(str(txt) for txt, lang in zip(tc2["text"].to_pylist(), tc2["lang"].to_pylist()) if txt and lang == "en")
+            if need_ro:
+                p_jw = hf_hub_download("hpprc/JWTDv2", repo_type="dataset", filename="data/test-00000-of-00001.parquet", local_dir=str(staging_dir))
+                tjw = pq.read_table(p_jw, columns=["pre_text", "post_text"])
+                for col in ("pre_text", "post_text"):
+                    for raw_t in tjw[col].to_pylist():
+                        if raw_t:
+                            for run in re_hira.findall(str(raw_t).translate(kata_to_hira)):
+                                if all(ch in HIRAGANA_AND_LONG for ch in run):
+                                    ext_ro_kana.append(run)
+                p_c2 = hf_hub_download("KazumaNaka/sumire-qwerty-typo-clean-v2", repo_type="dataset", filename="data/test_sealed/part-00000.parquet", local_dir=str(staging_dir), token=token)
+                tc2 = pq.read_table(p_c2, columns=["text", "lang"])
+                for txt, lang in zip(tc2["text"].to_pylist(), tc2["lang"].to_pylist()):
+                    if txt and lang == "ja":
+                        ts = str(txt)
+                        for run in re_hira.findall(ts.translate(kata_to_hira)):
+                            if all(ch in HIRAGANA_AND_LONG for ch in run):
+                                ext_ro_kana.append(run)
+                        if ts.isascii() and ts.isalpha() and len(ts) >= 3:
+                            rk = romaji_to_kana(ts.lower())
+                            if len(rk) >= 6 and all(ch in HIRAGANA_AND_LONG for ch in rk):
+                                ext_ro_kana.append(rk)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load external eval sets for leak_policy=external: {exc}") from exc
+
     train_leak_guard = build_eval_leak_guard(
         gold_en=gold_en,
         gold_ro=gold_ro,
         val_en_rows=val_en_rows,
         val_ro_rows=val_ro_rows,
+        external_en_texts=ext_en_texts,
+        external_ro_kana=ext_ro_kana,
+        exclude_gold=exclude_gold,
     )
 
     return CorpusSplitData(
@@ -278,6 +336,70 @@ def load_corpus_split(
     )
 
 
+_RE_EN_TOK_RK = re.compile(r"[A-Za-z]+(?:['-][A-Za-z]+)*")
+
+
+def load_real_en_keystroke_train_samples(
+    *,
+    hf_repo: str = "KazumaNaka/sumire-qwerty-typo-clean-v2",
+    clean_en_vocab: frozenset[str],
+    leak_guard: EvalLeakGuard,
+    staging_dir: Path,
+    token: Optional[str] = None,
+) -> list[NoisySample]:
+    """Load real human phone/desktop keystroke word samples from `real_keystrokes/train.parquet`.
+
+    Strictly verifies participant disjointness against `real_keystrokes/test_sealed.parquet`
+    (`train_users & test_users == set()`) and blocks any real-word overcorrection or leak-guard match.
+    """
+    from huggingface_hub import hf_hub_download
+
+    p_tr = hf_hub_download(hf_repo, repo_type="dataset", filename="real_keystrokes/train.parquet", local_dir=str(staging_dir), token=token)
+    p_te = hf_hub_download(hf_repo, repo_type="dataset", filename="real_keystrokes/test_sealed.parquet", local_dir=str(staging_dir), token=token)
+    tr_rows = pq.read_table(p_tr).to_pylist()
+    te_rows = pq.read_table(p_te, columns=["participant_uid"]).to_pylist()
+    tr_users = {str(r.get("participant_uid") or "") for r in tr_rows}
+    te_users = {str(r.get("participant_uid") or "") for r in te_rows}
+    overlap = tr_users & te_users
+    if overlap:
+        raise RuntimeError(f"Participant leak between real_keystrokes train and test_sealed: {sorted(overlap)[:5]}")
+
+    samples: list[NoisySample] = []
+    for r in tr_rows:
+        if str(r.get("split") or "") != "train":
+            continue
+        src_toks = [m.group(0).lower() for m in _RE_EN_TOK_RK.finditer(str(r.get("src") or ""))]
+        tgt_toks = [m.group(0).lower() for m in _RE_EN_TOK_RK.finditer(str(r.get("tgt") or ""))]
+        sm = difflib.SequenceMatcher(a=src_toks, b=tgt_toks)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "replace" and (i2 - i1) == (j2 - j1):
+                for off in range(i2 - i1):
+                    sw = src_toks[i1 + off]
+                    tw = tgt_toks[j1 + off]
+                    if sw == tw or len(sw) < 3 or not (is_valid_en_word(sw) and is_valid_en_word(tw)):
+                        continue
+                    if tw not in clean_en_vocab or is_en_real_word_overcorrection("", sw, tw, clean_en_vocab):
+                        continue
+                    passes = decompose_to_passes(sw, tw, max_passes=2)
+                    if not passes:
+                        continue
+                    ctx = normalize_en_left_context(" ".join(src_toks[: i1 + off]))
+                    if any(is_en_real_word_overcorrection(ctx, ps, pt, clean_en_vocab) for ps, pt, _ in passes):
+                        continue
+                    if any(leak_guard.is_en_sample_leaked(ctx, ps, pt) for ps, pt, _ in passes):
+                        continue
+                    for ps, pt, ptags in passes:
+                        samples.append(NoisySample(src=ps, tgt=pt, tags=ptags, category="real_keystroke_en", left_ctx=ctx, mode="en"))
+            elif tag == "equal":
+                for k in range(i1, i2):
+                    w = src_toks[k]
+                    if w in clean_en_vocab and len(w) >= 3:
+                        ctx = normalize_en_left_context(" ".join(src_toks[:k]))
+                        if not leak_guard.is_en_sample_leaked(ctx, w, w):
+                            samples.append(NoisySample(src=w, tgt=w, tags=["$KEEP"] * (len(w) + 1), category="real_keystroke_clean", left_ctx=ctx, mode="en"))
+    return samples
+
+
 class DynamicQwertyTrainDataset(Dataset):
     """Online Round-12 dynamic-noise training dataset for EN-only, RO-only, or unified QWERTY models."""
 
@@ -291,6 +413,8 @@ class DynamicQwertyTrainDataset(Dataset):
         ro_long_concat_prob: float = 0.10,
         en_contraction_repeat: int = 3,
         context_dropout_prob: float = 0.35,
+        real_en_samples: Optional[list[NoisySample]] = None,
+        real_en_repeat: int = 12,
         seed: int = 42,
     ):
         if task not in VALID_TASKS:
@@ -321,6 +445,9 @@ class DynamicQwertyTrainDataset(Dataset):
                     extra_c.extend([i] * (self.en_contraction_repeat - 1))
             self._en_indices.extend(extra_c)
         self._n_en = len(self._en_indices)
+        self.real_en_samples: list[NoisySample] = list(real_en_samples) if (real_en_samples and task in ("en", "unified")) else []
+        self.real_en_repeat = max(1, int(real_en_repeat)) if self.real_en_samples else 0
+        self._n_real_en = len(self.real_en_samples) * self.real_en_repeat
 
         self._n_ro_raw = len(self.ro_rows)
         self._n_ro_eff = self._n_ro_raw * self.ro_repeat
@@ -344,7 +471,7 @@ class DynamicQwertyTrainDataset(Dataset):
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
-        return self._n_en + self._n_ro_eff
+        return self._n_en + self._n_real_en + self._n_ro_eff
 
     def estimated_lengths(self) -> list[int]:
         lens: list[int] = []
@@ -352,6 +479,9 @@ class DynamicQwertyTrainDataset(Dataset):
             for src_i in self._en_indices:
                 ctx, w, _ = self.en_rows[src_i]
                 lens.append(min(self.max_len, len(ctx) + len(w) + 2))
+            if self._n_real_en > 0:
+                base_rlens = [min(self.max_len, len(sp.left_ctx) + len(sp.src) + 2) for sp in self.real_en_samples]
+                lens.extend(base_rlens * self.real_en_repeat)
         if self.task in ("ro", "unified"):
             for local_idx in range(self._n_ro_eff):
                 if self._ro_long_stride > 0 and (local_idx % self._ro_long_stride) == 0:
@@ -380,7 +510,7 @@ class DynamicQwertyTrainDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[list[int], list[int]]:
         rng = random.Random(self.seed ^ ((self.epoch + 1) * 1_000_003) ^ (idx * 2_654_435_761))
 
-        if self.task == "en" or (self.task == "unified" and idx < self._n_en):
+        if self.task in ("en", "unified") and idx < self._n_en:
             en_src_idx = self._en_indices[idx]
             left_ctx, word, is_guard = self.en_rows[en_src_idx]
             samples = generate_en_sample(
@@ -419,7 +549,21 @@ class DynamicQwertyTrainDataset(Dataset):
             labels = ([-100] * edit_off) + tag_ids
             return ids, labels
 
-        local_idx = idx - self._n_en
+        if self._n_real_en > 0 and self._n_en <= idx < self._n_en + self._n_real_en:
+            sp = self.real_en_samples[(idx - self._n_en) % len(self.real_en_samples)]
+            use_ctx = sp.left_ctx
+            if use_ctx and self.context_dropout_prob > 0.0 and rng.random() < self.context_dropout_prob:
+                if not self.leak_guard.is_en_sample_leaked("", sp.src, sp.tgt):
+                    use_ctx = ""
+            ids, edit_off, clipped = safe_encode_input("en", use_ctx, sp.src, max_len=self.max_len)
+            if clipped == sp.src and len(sp.tags) == len(clipped) + 1:
+                tag_ids = [TAG_TO_ID[t] for t in sp.tags]
+            else:
+                tag_ids = [TAG_TO_ID["$KEEP"]] * (len(clipped) + 1)
+            labels = ([-100] * edit_off) + tag_ids
+            return ids, labels
+
+        local_idx = idx - self._n_en - self._n_real_en
         ro_idx = local_idx % self._n_ro_raw
         kana, is_guard = self.ro_rows[ro_idx]
         is_long_slot = self._ro_long_stride > 0 and (local_idx % self._ro_long_stride) == 0

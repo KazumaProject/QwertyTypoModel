@@ -131,21 +131,29 @@ def run_qa_audit_on_iterables(
     seed: int = 42,
     external_en_files: Iterable[str | Path] = (),
     external_ro_files: Iterable[str | Path] = (),
+    external_en_texts: Iterable[str] = (),
+    external_ro_kana: Iterable[str] = (),
+    leak_policy: str = "strict_gold",
 ) -> dict[str, Any]:
     """Run all 8 automated QA gates streaming across 100% of ALL rows.
 
-    With `trajectory_pool_cap=500_000`, BOTH `smoke` (9k) and `pilot` (450k) undergo
-    100% FULL-CORPUS dynamic noise, conflict, ambiguity, and input-level eval overlap auditing
-    (every single EN and RO row audited, zero subsampling!).
+    - `leak_policy="strict_gold"` (legacy `v1`): blocks ALL 300 Gold EN + ALL 300 Gold RO + Val + External evals.
+    - `leak_policy="external"` (`v2`): keeps everyday core vocabulary learnable while strictly enforcing 0%
+      overlap against ALL Val splits and ALL external/sealed test splits (JFLEG, `real_keystrokes/test_sealed`,
+      `clean-v2 test_sealed`, `JWTDv2 test`).
     """
+    if leak_policy not in ("strict_gold", "external"):
+        raise ValueError(f"Unknown leak_policy {leak_policy!r}; expected 'strict_gold' or 'external'")
+    exclude_gold = leak_policy == "strict_gold"
     rng = random.Random(seed)
     clean_en_vocab, _, _ = load_en_clean_lexicon()
 
     gold_en = build_gold_en_300()
     gold_ro = build_gold_ro_300()
 
-    # Single-source-of-truth EvalLeakGuard: ALL 300 Gold EN (incl. 224 empty-ctx!)
-    # + ALL 300 Gold RO (incl. 25 clean_prefix!) + ALL Val EN/RO + optional external evals.
+    ext_en_list = list(external_en_texts)
+    ext_ro_list = list(external_ro_kana)
+
     leak_guard = build_eval_leak_guard(
         gold_en=gold_en,
         gold_ro=gold_ro,
@@ -153,6 +161,9 @@ def run_qa_audit_on_iterables(
         val_ro_rows=val_ro_rows,
         external_en_files=external_en_files,
         external_ro_files=external_ro_files,
+        external_en_texts=ext_en_list,
+        external_ro_kana=ext_ro_list,
+        exclude_gold=exclude_gold,
     )
     # Independent read-only audit guard to verify generated dynamic outputs independently
     audit_guard = build_eval_leak_guard(
@@ -162,6 +173,9 @@ def run_qa_audit_on_iterables(
         val_ro_rows=val_ro_rows,
         external_en_files=external_en_files,
         external_ro_files=external_ro_files,
+        external_en_texts=ext_en_list,
+        external_ro_kana=ext_ro_list,
+        exclude_gold=exclude_gold,
     )
 
     # --- Streaming pass over 100% of EN rows ---
@@ -572,6 +586,7 @@ def run_qa_audit_on_iterables(
         report["gates"]["gate4_noise_roundtrip"]["passed"] = False
 
     # --- Gate 6: Zero-Leak, Global Zero-Duplicate & Generated-Eval Zero-Overlap ---
+    val_gold_ok = (not exclude_gold) or (val_en_vs_gold_leaks == 0 and val_ro_vs_gold_leaks == 0)
     gate6_pass = (
         en_leaks == 0
         and ro_leaks == 0
@@ -579,15 +594,18 @@ def run_qa_audit_on_iterables(
         and ro_dups == 0
         and val_en_dups == 0
         and val_ro_dups == 0
-        and val_en_vs_gold_leaks == 0
-        and val_ro_vs_gold_leaks == 0
+        and val_gold_ok
         and gen_en_eval_overlap == 0
         and gen_ro_eval_overlap == 0
     )
     report["gates"]["gate6_zero_leak_and_dedup"] = {
         "passed": gate6_pass,
-        "gold_en_registered": len(gold_en),
-        "gold_ro_registered": len(gold_ro),
+        "leak_policy": leak_policy,
+        "exclude_gold": exclude_gold,
+        "gold_en_registered": len(gold_en) if exclude_gold else 0,
+        "gold_ro_registered": len(gold_ro) if exclude_gold else 0,
+        "external_en_texts_registered": len(ext_en_list),
+        "external_ro_kana_registered": len(ext_ro_list),
         "input_level_isolation": True,
         "en_leaks": en_leaks,
         "ro_leaks": ro_leaks,
@@ -678,6 +696,9 @@ def run_qa_audit_on_records(
     seed: int = 42,
     external_en_files: Iterable[str | Path] = (),
     external_ro_files: Iterable[str | Path] = (),
+    external_en_texts: Iterable[str] = (),
+    external_ro_kana: Iterable[str] = (),
+    leak_policy: str = "strict_gold",
 ) -> dict[str, Any]:
     """Run all 8 automated QA gates on in-memory records."""
     return run_qa_audit_on_iterables(
@@ -693,4 +714,7 @@ def run_qa_audit_on_records(
         seed=seed,
         external_en_files=external_en_files,
         external_ro_files=external_ro_files,
+        external_en_texts=external_en_texts,
+        external_ro_kana=external_ro_kana,
+        leak_policy=leak_policy,
     )
