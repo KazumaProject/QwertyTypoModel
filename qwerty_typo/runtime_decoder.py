@@ -31,7 +31,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from .resources import UNAMBIGUOUS_CONTRACTION_DROPS
+from .resources import KNOWN_EN_MISSPELLINGS_DENY, UNAMBIGUOUS_CONTRACTION_DROPS
 from .romaji import romaji_to_kana
 from .vocab import (
     DELETE_TAG,
@@ -311,7 +311,7 @@ def decode_en_production(
     # 2. Valid mid-typing prefix -> NEVER auto-complete (`cand.startswith(src)`), and require slightly
     #    stronger bar (`tau=0.86, mkp=0.10`) for non-completion edits (rescues `untill->until`, `workd->world`,
     #    `helo->hello` while blocking truncated-prefix FPs like `wednesd->wedness`, `instagr->instage`).
-    if _is_en_prefix(src, en_prefix_set) and src not in UNAMBIGUOUS_CONTRACTION_DROPS:
+    if _is_en_prefix(src, en_prefix_set) and src not in UNAMBIGUOUS_CONTRACTION_DROPS and src not in KNOWN_EN_MISSPELLINGS_DENY:
         strict_pred, strict_conf = _decode_with_probs(
             src,
             probs,

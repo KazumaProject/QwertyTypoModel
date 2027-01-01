@@ -40,7 +40,7 @@ from .noise import (
     _inject_single_omission,
     _inject_single_substitution,
     _inject_single_transposition,
-    simulate_ro_spatial_features,
+    simulate_qwerty_spatial_features,
 )
 from .romaji import kana_to_romaji, romaji_to_kana
 from .runtime_decoder import decode_en_production, decode_ro_production
@@ -232,12 +232,12 @@ def _extract_spatial_inputs(cases: Sequence[dict[str, Any]]) -> Optional[list[An
     return raw if any(x is not None for x in raw) else None
 
 
-def attach_deterministic_ro_spatial(
+def attach_deterministic_qwerty_spatial(
     cases: Sequence[dict[str, Any]],
     *,
     seed: int = 202605,
 ) -> list[dict[str, Any]]:
-    """Attach deterministic realistic 2D QWERTY touch features to Romaji eval cases."""
+    """Attach deterministic realistic 2D QWERTY touch features to EN or RO eval cases."""
     import random
 
     rng = random.Random(seed)
@@ -250,11 +250,14 @@ def attach_deterministic_ro_spatial(
         else:
             passes = decompose_to_passes(src, tgt, max_passes=2)
             tags = passes[0][2] if passes else [KEEP_TAG] * (len(src) + 1)
-        a1, a2, sf = simulate_ro_spatial_features(src, tags, rng, spatial_dropout_prob=0.0)
+        a1, a2, sf = simulate_qwerty_spatial_features(src, tags, rng, spatial_dropout_prob=0.0)
         copied = dict(rec)
         copied["spatial_input"] = (a1, a2, sf)
         out.append(copied)
     return out
+
+
+attach_deterministic_ro_spatial = attach_deterministic_qwerty_spatial
 
 
 @torch.no_grad()
@@ -468,6 +471,7 @@ def sweep_tau_on_val(
 ) -> tuple[float, dict[str, dict[str, Any]]]:
     """Calibrate `tau` (with coupled `max_keep_prob` and safe `del_tau`) STRICTLY on internal `val` cases."""
     items = [(str(c.get("left_ctx") or ""), str(c["src"])) for c in val_cases]
+    spatial_inputs = _extract_spatial_inputs(val_cases)
     is_ro = mode == "ro"
     eff_min_clean = (0.992 if is_ro else 0.994) if min_clean_acc is None else float(min_clean_acc)
     sweep: dict[str, dict[str, Any]] = {}
@@ -587,7 +591,7 @@ def evaluate_cases_ktv4_int8(
         sp_entry = rec.get("spatial_input")
         for pass_idx in range(max_passes):
             ids, edit_off, clipped = safe_encode_input(mode, ctx, cur, max_len=runner.max_len, use_ro_v5=use_ro_v5)
-            if use_ro_v5 and pass_idx == 0 and sp_entry is not None:
+            if feat_dim > 0 and pass_idx == 0 and sp_entry is not None:
                 a1_raw, a2_raw, f_raw = sp_entry
                 seq_len = len(ids)
                 act_start = edit_off + 1

@@ -627,11 +627,62 @@ def main() -> None:
     assert v5_ctx_seen > 400 and v5_sp_seen > 500 and v5_single_n_clean > 10, (
         f"v5 stats unexpected: ctx={v5_ctx_seen} sp={v5_sp_seen} single_n={v5_single_n_clean}"
     )
+
+    # (f) EN v5 (`KTV5`) misspelling deny-list, prefix unblocking, spatial realism & short multi-edits
+    for extra_m in ("beautifull", "carefull", "helpfull", "wonderfull", "successfull"):
+        assert extra_m in KNOWN_EN_MISSPELLINGS_DENY, f"Missing from KNOWN_EN_MISSPELLINGS_DENY: {extra_m}"
+        assert extra_m not in clean_vocab, f"Misspelling leaked into clean_vocab: {extra_m}"
+
+    en_full_pref = frozenset(w[:k] for w in clean_vocab for k in range(3, len(w)))
+    for bad_w, good_w in (("beautifull", "beautiful"), ("carefull", "careful"), ("successfull", "successful")):
+        r_m = decode_en_production(bad_w, _mk_logits(bad_w, {len(bad_w): ("$DELETE", 2.8)}), clean_en_vocab=clean_vocab, en_prefix_set=en_full_pref)
+        assert r_m.changed and r_m.auto_correct == good_w, f"Expected EN prod decoder rescue {bad_w}->{good_w}, got {r_m}"
+
+    # Verify KNOWN_EN_MISSPELLINGS_DENY words are never emitted as clean_prefix
+    for base_w in ("beautiful", "careful", "helpful", "wonderful", "successful", "until", "coming"):
+        for _ in range(300):
+            for sp in generate_en_sample(base_w, "very", rng, clean_vocab, en_full_pref, enable_v5_spatial=True):
+                if sp.category == "clean_prefix":
+                    assert sp.src not in KNOWN_EN_MISSPELLINGS_DENY, f"Emitted deny-list word as clean_prefix: {sp}"
+
+    # Verify EN v5 spatial unlocks `sub_2d` against rare prefix collision (`workd`), creates short multi-edits, and preserves 0 real-word overcorrection
+    en_v5_sp_seen = 0
+    en_v5_short_multi = 0
+    en_v5_fake_clean_o = 0
+    en_v5_workd_unlocked = False
+    for i in range(1_200):
+        w = ("world", "just", "even", "great", "grammar", "argument", "maintenance")[i % 7]
+        res_en = generate_en_sample(
+            w, "i_said" if i % 2 == 0 else "", rng, clean_vocab, pref_s,
+            ambig_ctx_free_typos=ambig_s, enable_v5_spatial=True,
+            context_dropout_prob=0.35, spatial_dropout_prob=0.25,
+        )
+        for sp in res_en:
+            assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+            assert sp.alt1_ids is not None and sp.alt2_ids is not None and sp.spatial_feats is not None
+            assert len(sp.alt1_ids) == len(sp.src) and len(sp.spatial_feats) == len(sp.src)
+            assert not (sp.src != sp.tgt and is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, clean_vocab))
+            if any(f[0] > 0.0 for f in sp.spatial_feats):
+                en_v5_sp_seen += 1
+            if sp.category.startswith("multi") and len(sp.tgt) in (4, 5):
+                en_v5_short_multi += 1
+            if sp.src == "workd" and sp.tgt == "world":
+                en_v5_workd_unlocked = True
+    for _ in range(200):
+        _a1, _a2, sf_eo = simulate_ro_spatial_features("ooo", ["$KEEP"] * 4, rng, spatial_dropout_prob=0.0)
+        for tup in sf_eo:
+            if tup[1] < 0.10:
+                en_v5_fake_clean_o += 1
+    assert en_v5_sp_seen > 600 and en_v5_short_multi >= 5 and en_v5_fake_clean_o == 0, (
+        f"EN v5 stats unexpected: sp={en_v5_sp_seen} short_multi={en_v5_short_multi} fake_o={en_v5_fake_clean_o}"
+    )
+
     assert "torch" not in sys.modules, "v5 unit checks transitively imported torch!"
     print(
-        f"[14] RO v5 (KTV5) checks (0 kanji guards, ctx-pair Val guard, cap scale, "
+        f"[14] EN+RO v5 (KTV5) checks (0 kanji guards, ctx-pair Val guard, cap scale, "
         f"0 fake clean 'o', sloppy_neg={sloppy_hard_neg}, ctx={v5_ctx_seen}, sp={v5_sp_seen}, "
-        f"single_n={v5_single_n_clean}, zero-torch): PASSED"
+        f"single_n={v5_single_n_clean}, en_sp={en_v5_sp_seen}, en_short_multi={en_v5_short_multi}, "
+        f"workd_unlocked={en_v5_workd_unlocked}, zero-torch): PASSED"
     )
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 

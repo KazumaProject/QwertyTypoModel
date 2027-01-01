@@ -136,6 +136,7 @@ def run_qa_audit_on_iterables(
     external_ro_kana: Iterable[str] = (),
     leak_policy: str = "strict_gold",
     ro_context_dedup: bool = False,
+    en_val_nonempty_ctx: bool = False,
 ) -> dict[str, Any]:
     """Run all 8 automated QA gates streaming across 100% of ALL rows.
 
@@ -463,6 +464,40 @@ def run_qa_audit_on_iterables(
             if len(sample_noisy_ro) < 60 and sp.src != sp.tgt:
                 sample_noisy_ro.append({"kana": row["kana"], "src": sp.src, "tgt": sp.tgt, "cat": sp.category})
 
+    # Additional KTV5 EN spatial audit when `en_val_nonempty_ctx` (or `ro_context_dedup`) is enabled
+    v5_en_roundtrip_fail = 0
+    v5_en_spatial_bad = 0
+    v5_en_checked = 0
+    if (en_val_nonempty_ctx or ro_context_dedup) and en_reservoir:
+        n_v5_en_test = min(2_000, len(en_reservoir))
+        for row in rng.sample(en_reservoir, n_v5_en_test):
+            samples_v5_en = generate_en_sample(
+                word=row["word"],
+                left_ctx=row.get("left_ctx", ""),
+                rng=rng,
+                high_freq_en_words=high_freq_en,
+                en_prefix_set=en_prefix_set,
+                is_guard=bool(row.get("is_guard", False)),
+                leak_guard=leak_guard,
+                ambig_ctx_free_typos=ambig_ctx_free_typos,
+                enable_v5_spatial=True,
+            )
+            for sp in samples_v5_en:
+                v5_en_checked += 1
+                if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
+                    v5_en_roundtrip_fail += 1
+                if sp.src != sp.tgt and is_en_real_word_overcorrection(sp.left_ctx, sp.src, sp.tgt, high_freq_en):
+                    en_real_word_overcorrection += 1
+                if sp.spatial_feats is None or len(sp.spatial_feats) != len(sp.src):
+                    v5_en_spatial_bad += 1
+                else:
+                    for tup in sp.spatial_feats:
+                        if len(tup) != 4 or any((not math.isfinite(x)) or x < 0.0 or x > 1.0 for x in tup):
+                            v5_en_spatial_bad += 1
+                            break
+                if audit_guard.is_en_sample_leaked(sp.left_ctx, sp.src, sp.tgt):
+                    gen_en_eval_overlap += 1
+
     # Additional KTV5 spatial + left-context QA check when `ro_context_dedup` is enabled
     v5_roundtrip_fail = 0
     v5_spatial_bad = 0
@@ -506,6 +541,8 @@ def run_qa_audit_on_iterables(
         and roundtrip_fail == 0
         and v5_roundtrip_fail == 0
         and v5_spatial_bad == 0
+        and v5_en_roundtrip_fail == 0
+        and v5_en_spatial_bad == 0
         and equiv_ro_collision == 0
         and ctx_free_en_collision == 0
         and en_real_word_overcorrection == 0
@@ -517,6 +554,9 @@ def run_qa_audit_on_iterables(
         "passed": gate4_pass,
         "tested_en": n_en_test,
         "tested_ro": n_ro_test,
+        "v5_en_checked": v5_en_checked,
+        "v5_en_roundtrip_fail": v5_en_roundtrip_fail,
+        "v5_en_spatial_bad": v5_en_spatial_bad,
         "v5_checked": v5_checked,
         "v5_roundtrip_fail": v5_roundtrip_fail,
         "v5_spatial_bad": v5_spatial_bad,
@@ -659,6 +699,12 @@ def run_qa_audit_on_iterables(
         report["gates"]["gate4_noise_roundtrip"]["passed"] = False
 
     # --- Gate 6: Zero-Leak, Global Zero-Duplicate & Generated-Eval Zero-Overlap ---
+    val_en_empty_ctx = (
+        sum(1 for r in val_en_rows if not (r.get("left_ctx") or ""))
+        if val_en_rows
+        else 0
+    )
+    val_en_ctx_ok = (not en_val_nonempty_ctx) or (val_en_empty_ctx == 0)
     val_gold_ok = (not exclude_gold) or (val_en_vs_gold_leaks == 0 and val_ro_vs_gold_leaks == 0)
     gate6_pass = (
         en_leaks == 0
@@ -667,6 +713,7 @@ def run_qa_audit_on_iterables(
         and ro_dups == 0
         and val_en_dups == 0
         and val_ro_dups == 0
+        and val_en_ctx_ok
         and val_gold_ok
         and gen_en_eval_overlap == 0
         and gen_ro_eval_overlap == 0
@@ -675,6 +722,8 @@ def run_qa_audit_on_iterables(
         "passed": gate6_pass,
         "leak_policy": leak_policy,
         "exclude_gold": exclude_gold,
+        "en_val_nonempty_ctx": en_val_nonempty_ctx,
+        "val_en_empty_ctx": val_en_empty_ctx,
         "gold_en_registered": len(gold_en) if exclude_gold else 0,
         "gold_ro_registered": len(gold_ro) if exclude_gold else 0,
         "external_en_texts_registered": len(ext_en_list),
@@ -769,6 +818,7 @@ def run_qa_audit_on_records(
     external_ro_kana: Iterable[str] = (),
     leak_policy: str = "strict_gold",
     ro_context_dedup: bool = False,
+    en_val_nonempty_ctx: bool = False,
 ) -> dict[str, Any]:
     """Run all 8 automated QA gates on in-memory records."""
     return run_qa_audit_on_iterables(
@@ -788,4 +838,5 @@ def run_qa_audit_on_records(
         external_ro_kana=external_ro_kana,
         leak_policy=leak_policy,
         ro_context_dedup=ro_context_dedup,
+        en_val_nonempty_ctx=en_val_nonempty_ctx,
     )

@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from qwerty_typo.evaluator import (
-    attach_deterministic_ro_spatial,
+    attach_deterministic_qwerty_spatial,
     evaluate_cases_ktv4_int8,
     evaluate_cases_production_pytorch,
     evaluate_cases_pytorch,
@@ -167,10 +167,10 @@ def main() -> None:
             assert ktv4_path is not None
             runner = KTV4Int8NumpyRunner(ktv4_path)
             if task == "auto":
-                if runner.spatial_feat_dim > 0 or runner.max_len in (MAX_SEQ_LEN_RO, MAX_SEQ_LEN_RO_V5):
-                    task = "ro"
-                elif runner.bos_id == CHAR_TO_ID[BOS_EN_TOKEN]:
+                if runner.bos_id == CHAR_TO_ID[BOS_EN_TOKEN]:
                     task = "en"
+                elif runner.spatial_feat_dim > 0 or runner.max_len in (MAX_SEQ_LEN_RO, MAX_SEQ_LEN_RO_V5):
+                    task = "ro"
                 else:
                     task = "unified"
             backend = (
@@ -248,10 +248,24 @@ def main() -> None:
         }
 
         if need_en:
+            is_en_spatial = (
+                (model is not None and int(getattr(model, "spatial_feat_dim", 0)) > 0)
+                or (runner is not None and int(getattr(runner, "spatial_feat_dim", 0)) > 0)
+            )
             clean_en_vocab, _, _ = load_en_clean_lexicon()
             en_prefix_set = frozenset(w[:k] for w in clean_en_vocab for k in range(3, len(w)))
             gold_en = build_gold_en_300()
             report["gold_en_300"] = strip_error_examples(_eval(gold_en, "en"))
+            if is_en_spatial:
+                gold_en_sp = attach_deterministic_qwerty_spatial(gold_en, seed=202605)
+                report["gold_en_300_spatial"] = strip_error_examples(_eval(gold_en_sp, "en"))
+                if model is not None and not args.no_production_decoder:
+                    report["gold_en_300_spatial_prod"] = strip_error_examples(
+                        evaluate_cases_production_pytorch(
+                            model, gold_en_sp, mode="en", device=device, decoder_params=dp_en,
+                            clean_en_vocab=clean_en_vocab, en_prefix_set=en_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                        )
+                    )
             if model is not None and not args.no_production_decoder:
                 report["gold_en_300_prod"] = strip_error_examples(
                     evaluate_cases_production_pytorch(
@@ -280,6 +294,16 @@ def main() -> None:
                                 clean_en_vocab=clean_en_vocab, en_prefix_set=en_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
                             )
                         )
+                    if is_en_spatial:
+                        phone_sp = attach_deterministic_qwerty_spatial(phone_cases, seed=202607)
+                        report["real_phone_en_sealed_spatial"] = strip_error_examples(_eval(phone_sp, "en"))
+                        if model is not None and not args.no_production_decoder:
+                            report["real_phone_en_sealed_spatial_prod"] = strip_error_examples(
+                                evaluate_cases_production_pytorch(
+                                    model, phone_sp, mode="en", device=device, decoder_params=dp_en,
+                                    clean_en_vocab=clean_en_vocab, en_prefix_set=en_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                                )
+                            )
                 except Exception as exc:
                     report["real_phone_en_sealed"] = {"error": str(exc)}
             if args.en_real_keylog_jsonl is not None and args.en_real_keylog_jsonl.is_file():
@@ -294,7 +318,7 @@ def main() -> None:
             report["gold_ro_300"] = strip_error_examples(_eval(gold_ro, "ro"))
             if is_ro_spatial:
                 report["gold_ro_300_spatial"] = strip_error_examples(
-                    _eval(attach_deterministic_ro_spatial(gold_ro, seed=202605), "ro")
+                    _eval(attach_deterministic_qwerty_spatial(gold_ro, seed=202605), "ro")
                 )
             if model is not None and not args.no_production_decoder:
                 report["gold_ro_300_prod"] = strip_error_examples(
@@ -322,7 +346,7 @@ def main() -> None:
                     report["clean_v2_ro_phone_sealed"] = strip_error_examples(_eval(c2_ro_cases, "ro"))
                     if is_ro_spatial:
                         report["clean_v2_ro_phone_sealed_spatial"] = strip_error_examples(
-                            _eval(attach_deterministic_ro_spatial(c2_ro_cases, seed=202607), "ro")
+                            _eval(attach_deterministic_qwerty_spatial(c2_ro_cases, seed=202607), "ro")
                         )
                     if model is not None and not args.no_production_decoder:
                         report["clean_v2_ro_phone_sealed_prod"] = strip_error_examples(

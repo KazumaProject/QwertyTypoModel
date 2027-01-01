@@ -121,6 +121,7 @@ SRC_EN_OASST = 2
 SRC_EN_TATOEBA = 3
 SRC_EN_LEXICON_SYNTH = 4
 SRC_EN_GUARD = 5
+SRC_EN_ULTRACHAT = 6
 
 SRC_RO_FINEWEB2 = 11
 SRC_RO_LLMJP = 12
@@ -222,8 +223,8 @@ def _iter_hf_text_stream(
                     seen += 1
                     continue
                 seen += 1
-                if text_field == "conversations":
-                    convs = row.get("conversations")
+                if text_field in ("conversations", "messages"):
+                    convs = row.get(text_field)
                     if isinstance(convs, list):
                         for turn in convs:
                             if isinstance(turn, dict):
@@ -998,6 +999,24 @@ def run_build(args: argparse.Namespace) -> None:
         rank_docs = 0
         cap_scale = 0.0
         path_prefix = args.path_prefix or "ro_v3_12m"
+    elif args.mode == "v3_smoke":
+        en_target = 6_000
+        ro_target = 3_000
+        shard_size = 3_000
+        val_en_n = 500
+        val_ro_n = 500
+        rank_docs = 500
+        cap_scale = en_target / 30_000_000
+        path_prefix = args.path_prefix or "v3_smoke"
+    elif args.mode == "v3":
+        en_target = 12_000_000
+        ro_target = 12_000_000
+        shard_size = 500_000
+        val_en_n = 15_000
+        val_ro_n = 15_000
+        rank_docs = 100_000
+        cap_scale = en_target / 30_000_000
+        path_prefix = args.path_prefix or "v3_24m"
     else:  # full
         en_target = 30_000_000
         ro_target = 15_000_000
@@ -1016,7 +1035,7 @@ def run_build(args: argparse.Namespace) -> None:
             dry_run_dir=Path(args.dry_run_dir) if args.dry_run_dir else None,
             batch_size=args.batch_commit_size,
             overwrite=bool(args.overwrite),
-            local_stage=args.mode in ("smoke", "pilot", "ro_v3_smoke"),
+            local_stage=args.mode in ("smoke", "pilot", "ro_v3_smoke", "v3_smoke"),
         )
 
         # 1. Configure LeakGuard according to leak_policy ("external" keeps everyday words learnable;
@@ -1069,6 +1088,7 @@ def run_build(args: argparse.Namespace) -> None:
         en_shard_idx = 0
         en_written = 0
 
+        is_v3_en = args.mode in ("v3", "v3_smoke")
         if en_target > 0:
             # Build English rank table (from FineWeb ODC-By file 0, zero CC-BY-SA wordfreq!)
             if args.offline_synth_smoke:
@@ -1101,6 +1121,8 @@ def run_build(args: argparse.Namespace) -> None:
                 val_word_counts: Counter[str] = Counter()
                 for doc in val_en_iter:
                     for ctx, w in extract_en_pairs_from_text(doc, clean_en_vocab):
+                        if is_v3_en and not ctx:
+                            continue
                         if val_word_counts[w] >= 15:
                             continue
                         h = _en_pair_hash(ctx, w)
@@ -1168,21 +1190,43 @@ def run_build(args: argparse.Namespace) -> None:
                     if len(en_buf) >= shard_size:
                         _flush_en_shard()
             else:
-                en_sources: list[tuple[int, int, Iterator[str]]] = [
-                    (
-                        SRC_EN_OASST,
-                        int(en_target * 0.12),
-                        _iter_hf_text_stream("OpenAssistant/oasst2", None, "train", "text", max_docs=200_000, lang_filter=("lang", "en")),
-                    ),
-                    (
-                        SRC_EN_FINEWEB,
-                        en_target,
-                        _iter_hf_parquet_uris(
-                            fineweb_en_uris[1:], "text",
-                            max_docs=20_000_000, skip_docs=0,
+                if is_v3_en:
+                    en_sources: list[tuple[int, int, Iterator[str]]] = [
+                        (
+                            SRC_EN_OASST,
+                            int(en_target * 0.15),
+                            _iter_hf_text_stream("OpenAssistant/oasst2", None, "train", "text", max_docs=250_000, lang_filter=("lang", "en")),
                         ),
-                    ),
-                ]
+                        (
+                            SRC_EN_ULTRACHAT,
+                            int(en_target * 0.30),
+                            _iter_hf_text_stream("HuggingFaceH4/ultrachat_200k", None, "train_sft", "messages", max_docs=600_000),
+                        ),
+                        (
+                            SRC_EN_FINEWEB,
+                            en_target,
+                            _iter_hf_parquet_uris(
+                                fineweb_en_uris[1:], "text",
+                                max_docs=25_000_000, skip_docs=0,
+                            ),
+                        ),
+                    ]
+                else:
+                    en_sources = [
+                        (
+                            SRC_EN_OASST,
+                            int(en_target * 0.12),
+                            _iter_hf_text_stream("OpenAssistant/oasst2", None, "train", "text", max_docs=200_000, lang_filter=("lang", "en")),
+                        ),
+                        (
+                            SRC_EN_FINEWEB,
+                            en_target,
+                            _iter_hf_parquet_uris(
+                                fineweb_en_uris[1:], "text",
+                                max_docs=20_000_000, skip_docs=0,
+                            ),
+                        ),
+                    ]
                 for src_id, src_limit, doc_iter in en_sources:
                     src_added = 0
                     for doc in doc_iter:
@@ -1215,7 +1259,7 @@ def run_build(args: argparse.Namespace) -> None:
             print("[EN] Skipping EN corpus stage (RO-only mode).", flush=True)
 
         # 5. Build Val RO + Train RO via parallel SudachiPy workers
-        is_ro_v3 = args.mode in ("ro_v3", "ro_v3_smoke")
+        is_ro_v3 = args.mode in ("ro_v3", "ro_v3_smoke", "v3", "v3_smoke")
         ro_cap_scale = max(0.01, ro_target / 12_000_000.0)
         print(f"[RO] Building Val RO ({val_ro_n:,}) & Train RO ({ro_target:,}) with {args.workers} workers (ctx_dedup={is_ro_v3})...", flush=True)
         val_ro_rows: list[dict[str, Any]] = []
@@ -1435,6 +1479,7 @@ def run_build(args: argparse.Namespace) -> None:
             external_ro_kana=ext_ro_kana,
             leak_policy=args.leak_policy,
             ro_context_dedup=is_ro_v3,
+            en_val_nonempty_ctx=is_v3_en,
         )
         qa_report["build_meta"] = {
             "mode": args.mode,
@@ -1478,6 +1523,7 @@ def run_build(args: argparse.Namespace) -> None:
             "mode": args.mode,
             "leak_policy": args.leak_policy,
             "ro_context_dedup": is_ro_v3,
+            "en_val_nonempty_ctx": is_v3_en,
             "path_prefix": path_prefix,
             "seed": args.seed,
             "qa_all_passed": True,
@@ -1506,7 +1552,7 @@ def run_build(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build HF-native Sumire QWERTY English & Romaji corpus.")
-    p.add_argument("--mode", choices=("smoke", "pilot", "medium", "full", "ro_v3_smoke", "ro_v3"), default="pilot")
+    p.add_argument("--mode", choices=("smoke", "pilot", "medium", "full", "ro_v3_smoke", "ro_v3", "v3_smoke", "v3"), default="pilot")
     p.add_argument("--hf-repo", type=str, default="KazumaNaka/sumire-qwerty-typo-corpus-v1")
     p.add_argument("--path-prefix", type=str, default="")
     p.add_argument("--dry-run-dir", type=str, default="", help="Write shards locally into a temp dir instead of HF push")

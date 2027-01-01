@@ -49,7 +49,8 @@ KNOWN_EN_MISSPELLINGS_DENY: frozenset[str] = frozenset(
         "supercede", "suprise", "surprize", "temperture", "tendancy", "therefor",
         "threshhold", "togehter", "tounge", "trafficking", "transfered", "twelth",
         "tyrany", "underate", "unecessary", "untill", "upmost", "usally",
-        "usefull", "vacume", "vegtable", "vehical", "vengence", "visable",
+        "usefull", "carefull", "helpfull", "wonderfull", "successfull",
+        "vacume", "vegtable", "vehical", "vengence", "visable",
         "wether", "whereever", "whitch", "writeing", "writting",
         # Unambiguous apostrophe-dropped contractions (should correct to `don't`, `can't`, `won't`, `i've`, etc.)
         # Strictly excluded from `clean_en_vocab` so `UNAMBIGUOUS_CONTRACTION_DROPS & clean_en_vocab == set()`!

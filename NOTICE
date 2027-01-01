@@ -21,8 +21,9 @@ Alan Beale). COCA 3-gram data usage complies with ESDB upstream terms.
 License: Open Data Commons Attribution License (ODC-By) v1.0
 Attribution: HuggingFaceFW FineWeb / FineWeb-2 Team (https://huggingface.co/HuggingFaceFW)
 
-## 3. OpenAssistant (`oasst1`, `oasst2`) & LLM-jp SFT/Chat Datasets
+## 3. OpenAssistant (`oasst1`, `oasst2`), UltraChat & LLM-jp SFT/Chat Datasets
 - `OpenAssistant/oasst1`, `OpenAssistant/oasst2`: Apache-2.0
+- `HuggingFaceH4/ultrachat_200k`: MIT
 - `llm-jp/magpie-sft-v1.0`, `llm-jp/oasst2-33k-ja`, `llm-jp/oasst1-21k-ja`: Apache-2.0
 - `llm-jp/hh-rlhf-12k-ja`: MIT
 

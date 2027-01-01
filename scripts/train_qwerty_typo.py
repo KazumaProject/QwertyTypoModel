@@ -46,14 +46,14 @@ if str(REPO_ROOT) not in sys.path:
 from qwerty_typo.dataset import (
     DynamicQwertyTrainDataset,
     LengthBucketBatchSampler,
+    build_deterministic_en_v5_val_cases,
     build_deterministic_ro_v5_val_cases,
-    build_deterministic_val_cases,
     collate_qwerty_batch,
     load_corpus_split,
     load_real_en_keystroke_train_samples,
 )
 from qwerty_typo.evaluator import (
-    attach_deterministic_ro_spatial,
+    attach_deterministic_qwerty_spatial,
     build_clean_safety_suite,
     evaluate_cases_ktv4_int8,
     evaluate_cases_production_pytorch,
@@ -78,7 +78,7 @@ from qwerty_typo.model import (
     resolve_decoder_params,
     verify_ktv4_int8_parity,
 )
-from qwerty_typo.noise import simulate_ro_spatial_features
+from qwerty_typo.noise import simulate_qwerty_spatial_features
 from qwerty_typo.vocab import (
     CHAR_VOCAB,
     DELETE_TAG,
@@ -348,6 +348,11 @@ def _write_model_card(out_dir: Path, config: dict[str, Any], report: dict[str, A
         rows.append(
             f"| **Gold EN 300** | {en_gold.get('f05', 0)*100:.2f}% | {en_gold.get('precision', 0)*100:.2f}% | {en_gold.get('recall', 0)*100:.2f}% | {en_gold.get('top3_recall', 0)*100:.2f}% | {en_gold.get('clean_acc', 0)*100:.2f}% | {en_gold.get('fpr', 0)*100:.2f}% |"
         )
+    en_gold_sp = report.get("gold_en_300_spatial", {})
+    if task in ("en", "unified") and en_gold_sp:
+        rows.append(
+            f"| **Gold EN 300 (Spatial)** | {en_gold_sp.get('f05', 0)*100:.2f}% | {en_gold_sp.get('precision', 0)*100:.2f}% | {en_gold_sp.get('recall', 0)*100:.2f}% | {en_gold_sp.get('top3_recall', 0)*100:.2f}% | {en_gold_sp.get('clean_acc', 0)*100:.2f}% | {en_gold_sp.get('fpr', 0)*100:.2f}% |"
+        )
     if task in ("en", "unified") and jfleg and "f05" in jfleg:
         rows.append(
             f"| **JFLEG Real EN** | {jfleg.get('f05', 0)*100:.2f}% | {jfleg.get('precision', 0)*100:.2f}% | {jfleg.get('recall', 0)*100:.2f}% | {jfleg.get('top3_recall', 0)*100:.2f}% | {jfleg.get('clean_acc', 0)*100:.2f}% | {jfleg.get('fpr', 0)*100:.2f}% |"
@@ -355,6 +360,11 @@ def _write_model_card(out_dir: Path, config: dict[str, Any], report: dict[str, A
     if task in ("en", "unified") and real_phone and "f05" in real_phone:
         rows.append(
             f"| **Real Phone EN (sealed)** | {real_phone.get('f05', 0)*100:.2f}% | {real_phone.get('precision', 0)*100:.2f}% | {real_phone.get('recall', 0)*100:.2f}% | {real_phone.get('top3_recall', 0)*100:.2f}% | {real_phone.get('clean_acc', 0)*100:.2f}% | {real_phone.get('fpr', 0)*100:.2f}% |"
+        )
+    real_phone_sp = report.get("real_phone_en_sealed_spatial", {})
+    if task in ("en", "unified") and real_phone_sp and "f05" in real_phone_sp:
+        rows.append(
+            f"| **Real Phone EN (sealed, Spatial)** | {real_phone_sp.get('f05', 0)*100:.2f}% | {real_phone_sp.get('precision', 0)*100:.2f}% | {real_phone_sp.get('recall', 0)*100:.2f}% | {real_phone_sp.get('top3_recall', 0)*100:.2f}% | {real_phone_sp.get('clean_acc', 0)*100:.2f}% | {real_phone_sp.get('fpr', 0)*100:.2f}% |"
         )
     if task in ("ro", "unified") and ro_gold:
         rows.append(
@@ -475,11 +485,12 @@ def main() -> None:
     max_len = args.max_len if args.max_len > 0 else int(preset_cfg["max_len"])
     spatial_feat_dim = int(preset_cfg.get("spatial_feat_dim", 0))
     max_left_ctx_chars = int(preset_cfg.get("max_left_ctx_chars", 0))
+    is_en_v5 = task == "en" and spatial_feat_dim > 0
     is_ro_v5 = task == "ro" and spatial_feat_dim > 0
     ktv4_bin_name = bin_filename_for_model(task, spatial_feat_dim)
 
     if task == "en":
-        lr = args.lr if args.lr > 0 else 1e-3
+        lr = args.lr if args.lr > 0 else (8e-4 if is_en_v5 else 1e-3)
         edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.6
         del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
             args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.8
@@ -554,8 +565,17 @@ def main() -> None:
             flush=True,
         )
 
+        val_en_spatial_cases: list[dict[str, Any]] = []
         val_ro_spatial_cases: list[dict[str, Any]] = []
-        if is_ro_v5:
+        if is_en_v5:
+            val_ro_cases = []
+            val_en_cases, val_en_spatial_cases = build_deterministic_en_v5_val_cases(data, val_seed=202604)
+            print(
+                f"[VAL] Materialized EN v5 internal deterministic Val: "
+                f"EN_no_spatial={len(val_en_cases):,}, EN_spatial={len(val_en_spatial_cases):,}",
+                flush=True,
+            )
+        elif is_ro_v5:
             val_en_cases = []
             val_ro_cases, val_ro_spatial_cases = build_deterministic_ro_v5_val_cases(data, val_seed=202604)
             print(
@@ -564,6 +584,7 @@ def main() -> None:
                 flush=True,
             )
         else:
+            from qwerty_typo.dataset import build_deterministic_val_cases
             val_en_cases, val_ro_cases = build_deterministic_val_cases(data, task=task, val_seed=202604)
             print(
                 f"[VAL] Materialized internal deterministic Val: EN={len(val_en_cases):,}, RO={len(val_ro_cases):,}",
@@ -597,6 +618,7 @@ def main() -> None:
             ro_repeat=ro_repeat,
             ro_long_concat_prob=args.ro_long_concat_prob,
             en_contraction_repeat=args.en_contraction_repeat,
+            enable_en_v5_spatial=is_en_v5,
             enable_ro_v5_spatial=is_ro_v5,
             real_en_samples=real_en_samples,
             real_en_repeat=args.real_en_repeat,
@@ -729,7 +751,12 @@ def main() -> None:
 
         grad_flow_info: Optional[dict[str, Any]] = None
         epoch_history: list[dict[str, Any]] = []
-        val_en_mon = val_en_cases[: min(2_000, len(val_en_cases))]
+        if is_en_v5:
+            val_en_mon = val_en_cases[: min(1_000, len(val_en_cases))]
+            val_en_sp_mon = val_en_spatial_cases[: min(1_000, len(val_en_spatial_cases))]
+        else:
+            val_en_mon = val_en_cases[: min(2_000, len(val_en_cases))]
+            val_en_sp_mon = []
         if is_ro_v5:
             val_ro_mon = val_ro_cases[: min(1_000, len(val_ro_cases))]
             val_ro_sp_mon = val_ro_spatial_cases[: min(1_000, len(val_ro_spatial_cases))]
@@ -857,6 +884,7 @@ def main() -> None:
 
             # Monitor & checkpoint best strictly using EMA weights (when enabled) on internal Val ONLY
             m_en: dict[str, Any] = {}
+            m_en_sp: dict[str, Any] = {}
             m_ro: dict[str, Any] = {}
             m_ro_sp: dict[str, Any] = {}
             ro_k: dict[str, Any] = {}
@@ -878,6 +906,21 @@ def main() -> None:
                         use_bf16=use_bf16,
                         compute_top3=False,
                     )
+                    if is_en_v5 and val_en_sp_mon:
+                        m_en_sp = evaluate_cases_pytorch(
+                            model,
+                            val_en_sp_mon,
+                            mode="en",
+                            device=device,
+                            tau=mon_dp_en["tau"],
+                            max_keep_prob=mon_dp_en["max_keep_prob"],
+                            del_tau=mon_dp_en["del_tau"],
+                            two_axis_max_keep=mon_dp_en["two_axis_max_keep"],
+                            two_axis_min_top1=mon_dp_en["two_axis_min_top1"],
+                            batch_size=args.batch_size,
+                            use_bf16=use_bf16,
+                            compute_top3=False,
+                        )
                 if need_ro:
                     m_ro = evaluate_cases_pytorch(
                         model,
@@ -912,8 +955,17 @@ def main() -> None:
                         ro_sp_k = m_ro_sp["kana_metrics"]
 
                 if task == "en":
-                    val_score = 0.70 * m_en["f05"] + 0.30 * m_en["clean_acc"]
-                    val_msg = f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}%"
+                    nosp_score = 0.70 * m_en["f05"] + 0.30 * m_en["clean_acc"]
+                    if is_en_v5 and m_en_sp:
+                        sp_score = 0.70 * m_en_sp["f05"] + 0.30 * m_en_sp["clean_acc"]
+                        val_score = 0.50 * nosp_score + 0.50 * sp_score
+                        val_msg = (
+                            f"ValEN_NoSp F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}% | "
+                            f"ValEN_Spatial F0.5={m_en_sp['f05']*100:.2f}% Clean={m_en_sp['clean_acc']*100:.2f}%"
+                        )
+                    else:
+                        val_score = nosp_score
+                        val_msg = f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}%"
                 elif task == "ro":
                     nosp_score = 0.70 * ro_k["kana_f05"] + 0.30 * ro_k["kana_clean_acc"]
                     if is_ro_v5 and ro_sp_k:
@@ -969,6 +1021,9 @@ def main() -> None:
             if need_en:
                 ep_rec["val_en_f05"] = m_en["f05"]
                 ep_rec["val_en_clean"] = m_en["clean_acc"]
+                if m_en_sp:
+                    ep_rec["val_en_spatial_f05"] = m_en_sp["f05"]
+                    ep_rec["val_en_spatial_clean"] = m_en_sp["clean_acc"]
             if need_ro:
                 ep_rec["val_ro_kana_f05"] = ro_k["kana_f05"]
                 ep_rec["val_ro_kana_clean"] = ro_k["kana_clean_acc"]
@@ -1017,8 +1072,9 @@ def main() -> None:
         val_en_sweep: dict[str, Any] = {}
         val_ro_sweep: dict[str, Any] = {}
         if need_en:
+            en_calib_cases = (val_en_cases + val_en_spatial_cases) if is_en_v5 else val_en_cases
             dp_en, val_en_sweep = sweep_decoder_params_on_val(
-                model, val_en_cases, mode="en", device=device, batch_size=args.batch_size, use_bf16=use_bf16
+                model, en_calib_cases, mode="en", device=device, batch_size=args.batch_size, use_bf16=use_bf16
             )
             tau_en = dp_en["tau"]
             config["decoder_params_en"] = dp_en
@@ -1041,14 +1097,18 @@ def main() -> None:
             data.clean_en_vocab, data.val_en_rows, data.val_ro_rows, task=task
         )
         val_en_full: dict[str, Any] = {}
+        val_en_spatial_full: dict[str, Any] = {}
         val_ro_full: dict[str, Any] = {}
         val_ro_spatial_full: dict[str, Any] = {}
         gold_en_res: dict[str, Any] = {}
+        gold_en_sp_res: dict[str, Any] = {}
         gold_ro_res: dict[str, Any] = {}
         gold_ro_sp_res: dict[str, Any] = {}
         gold_en_prod_res: dict[str, Any] = {}
+        gold_en_sp_prod_res: dict[str, Any] = {}
         gold_ro_prod_res: dict[str, Any] = {}
         safety_en_res: dict[str, Any] = {}
+        safety_en_sp_res: dict[str, Any] = {}
         safety_ro_res: dict[str, Any] = {}
         safety_ro_sp_res: dict[str, Any] = {}
         safety_en_prod_res: dict[str, Any] = {}
@@ -1057,6 +1117,8 @@ def main() -> None:
         jfleg_prod_res: dict[str, Any] = {}
         real_phone_en_res: dict[str, Any] = {}
         real_phone_en_prod_res: dict[str, Any] = {}
+        real_phone_en_sp_res: dict[str, Any] = {}
+        real_phone_en_sp_prod_res: dict[str, Any] = {}
         jwtdv2_res: dict[str, Any] = {}
         jwtdv2_prod_res: dict[str, Any] = {}
         clean_v2_ro_res: dict[str, Any] = {}
@@ -1068,7 +1130,9 @@ def main() -> None:
 
         if need_en:
             assert dp_en is not None and tau_en is not None
-            en_full_prefix_set = frozenset(w[:k] for w in data.clean_en_vocab for k in range(3, len(w)))
+            en_prod_prefix_set = data.en_prefix_set if data.en_prefix_set else frozenset(
+                w[:k] for w in data.clean_en_vocab for k in range(3, len(w))
+            )
             en_kw = dict(
                 mode="en",
                 device=device,
@@ -1081,16 +1145,27 @@ def main() -> None:
                 use_bf16=use_bf16,
             )
             val_en_full = evaluate_cases_pytorch(model, val_en_cases, **en_kw)
+            if is_en_v5 and val_en_spatial_cases:
+                val_en_spatial_full = evaluate_cases_pytorch(model, val_en_spatial_cases, **en_kw)
             gold_en_res = evaluate_cases_pytorch(model, data.gold_en, **en_kw)
             gold_en_prod_res = evaluate_cases_production_pytorch(
                 model, data.gold_en, mode="en", device=device, decoder_params=dp_en,
-                clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_prod_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
             )
             safety_en_res = evaluate_cases_pytorch(model, clean_en_suite, compute_top3=False, **en_kw)
             safety_en_prod_res = evaluate_cases_production_pytorch(
                 model, clean_en_suite, mode="en", device=device, decoder_params=dp_en,
-                clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_prod_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
             )
+            if is_en_v5:
+                gold_en_sp_cases = attach_deterministic_qwerty_spatial(data.gold_en, seed=202605)
+                gold_en_sp_res = evaluate_cases_pytorch(model, gold_en_sp_cases, **en_kw)
+                gold_en_sp_prod_res = evaluate_cases_production_pytorch(
+                    model, gold_en_sp_cases, mode="en", device=device, decoder_params=dp_en,
+                    clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_prod_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                )
+                safety_en_sp_cases = attach_deterministic_qwerty_spatial(clean_en_suite, seed=202606)
+                safety_en_sp_res = evaluate_cases_pytorch(model, safety_en_sp_cases, compute_top3=False, **en_kw)
 
             if not args.skip_jfleg:
                 try:
@@ -1098,7 +1173,7 @@ def main() -> None:
                     jfleg_res = evaluate_cases_pytorch(model, jfleg_cases, **en_kw)
                     jfleg_prod_res = evaluate_cases_production_pytorch(
                         model, jfleg_cases, mode="en", device=device, decoder_params=dp_en,
-                        clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                        clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_prod_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
                     )
                     print(
                         f"[JFLEG REAL EN] RAW F0.5={jfleg_res['f05']*100:.2f}% Clean={jfleg_res['clean_acc']*100:.2f}% | "
@@ -1116,8 +1191,15 @@ def main() -> None:
                     real_phone_en_res = evaluate_cases_pytorch(model, phone_cases, **en_kw)
                     real_phone_en_prod_res = evaluate_cases_production_pytorch(
                         model, phone_cases, mode="en", device=device, decoder_params=dp_en,
-                        clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_full_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                        clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_prod_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
                     )
+                    if is_en_v5:
+                        phone_sp_cases = attach_deterministic_qwerty_spatial(phone_cases, seed=202607)
+                        real_phone_en_sp_res = evaluate_cases_pytorch(model, phone_sp_cases, **en_kw)
+                        real_phone_en_sp_prod_res = evaluate_cases_production_pytorch(
+                            model, phone_sp_cases, mode="en", device=device, decoder_params=dp_en,
+                            clean_en_vocab=data.clean_en_vocab, en_prefix_set=en_prod_prefix_set, batch_size=args.batch_size, use_bf16=use_bf16,
+                        )
                     print(
                         f"[REAL PHONE EN SEALED] RAW F0.5={real_phone_en_res['f05']*100:.2f}% Clean={real_phone_en_res['clean_acc']*100:.2f}% | "
                         f"PROD(+LEX) F0.5={real_phone_en_prod_res['f05']*100:.2f}% P={real_phone_en_prod_res['precision']*100:.2f}% "
@@ -1160,9 +1242,9 @@ def main() -> None:
                 model, clean_ro_suite, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
             )
             if is_ro_v5:
-                gold_ro_sp_cases = attach_deterministic_ro_spatial(data.gold_ro, seed=202605)
+                gold_ro_sp_cases = attach_deterministic_qwerty_spatial(data.gold_ro, seed=202605)
                 gold_ro_sp_res = evaluate_cases_pytorch(model, gold_ro_sp_cases, **ro_kw)
-                safety_ro_sp_cases = attach_deterministic_ro_spatial(clean_ro_suite, seed=202606)
+                safety_ro_sp_cases = attach_deterministic_qwerty_spatial(clean_ro_suite, seed=202606)
                 safety_ro_sp_res = evaluate_cases_pytorch(model, safety_ro_sp_cases, compute_top3=False, **ro_kw)
 
             if not args.skip_jwtdv2:
@@ -1189,7 +1271,7 @@ def main() -> None:
                     clean_v2_ro_res = evaluate_cases_pytorch(model, c2_cases, **ro_kw)
                     if is_ro_v5:
                         clean_v2_ro_sp_res = evaluate_cases_pytorch(
-                            model, attach_deterministic_ro_spatial(c2_cases, seed=202607), **ro_kw
+                            model, attach_deterministic_qwerty_spatial(c2_cases, seed=202607), **ro_kw
                         )
                     clean_v2_ro_prod_res = evaluate_cases_production_pytorch(
                         model, c2_cases, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
@@ -1252,16 +1334,20 @@ def main() -> None:
             two_axis_min_top1=primary_dp["two_axis_min_top1"],
         )
         parity_spatial_info: dict[str, Any] = {}
-        if is_ro_v5:
+        if is_en_v5 or is_ro_v5:
             import random as _py_random
             sp_rng = _py_random.Random(202605)
             sp_parity_samples: list[tuple[str, str, str]] = []
             sp_parity_inputs: list[Any] = []
-            for c in ro_strat[:30]:
+            sp_src_slice = en_strat[:30] if is_en_v5 else ro_strat[:30]
+            for c in sp_src_slice:
                 s_src = str(c["src"])
                 sp_tags = ["$KEEP"] * (len(s_src) + 1)
-                a1, a2, sf = simulate_ro_spatial_features(s_src, sp_tags, sp_rng, spatial_dropout_prob=0.0)
-                sp_parity_samples.append(("ro", "kyouha", s_src))
+                a1, a2, sf = simulate_qwerty_spatial_features(s_src, sp_tags, sp_rng, spatial_dropout_prob=0.0)
+                if is_en_v5:
+                    sp_parity_samples.append(("en", str(c.get("left_ctx") or ""), s_src))
+                else:
+                    sp_parity_samples.append(("ro", "kyouha", s_src))
                 sp_parity_inputs.append((a1, a2, sf))
             parity_spatial_info = verify_ktv4_int8_parity(
                 model,
@@ -1334,14 +1420,18 @@ def main() -> None:
             "val_en_sweep": val_en_sweep,
             "val_ro_sweep": val_ro_sweep,
             "val_en_full": strip_error_examples(val_en_full) if val_en_full else {},
+            "val_en_spatial_full": strip_error_examples(val_en_spatial_full) if val_en_spatial_full else {},
             "val_ro_full": strip_error_examples(val_ro_full) if val_ro_full else {},
             "val_ro_spatial_full": strip_error_examples(val_ro_spatial_full) if val_ro_spatial_full else {},
             "gold_en_300": strip_error_examples(gold_en_res) if gold_en_res else {},
+            "gold_en_300_spatial": strip_error_examples(gold_en_sp_res) if gold_en_sp_res else {},
             "gold_en_300_prod": strip_error_examples(gold_en_prod_res) if gold_en_prod_res else {},
+            "gold_en_300_spatial_prod": strip_error_examples(gold_en_sp_prod_res) if gold_en_sp_prod_res else {},
             "gold_ro_300": strip_error_examples(gold_ro_res) if gold_ro_res else {},
             "gold_ro_300_spatial": strip_error_examples(gold_ro_sp_res) if gold_ro_sp_res else {},
             "gold_ro_300_prod": strip_error_examples(gold_ro_prod_res) if gold_ro_prod_res else {},
             "safety_clean_en": strip_error_examples(safety_en_res) if safety_en_res else {},
+            "safety_clean_en_spatial": strip_error_examples(safety_en_sp_res) if safety_en_sp_res else {},
             "safety_clean_en_prod": strip_error_examples(safety_en_prod_res) if safety_en_prod_res else {},
             "safety_clean_ro": strip_error_examples(safety_ro_res) if safety_ro_res else {},
             "safety_clean_ro_spatial": strip_error_examples(safety_ro_sp_res) if safety_ro_sp_res else {},
@@ -1350,6 +1440,8 @@ def main() -> None:
             "jfleg_real_en_prod": strip_error_examples(jfleg_prod_res) if jfleg_prod_res else {},
             "real_phone_en_sealed": strip_error_examples(real_phone_en_res) if real_phone_en_res else {},
             "real_phone_en_sealed_prod": strip_error_examples(real_phone_en_prod_res) if real_phone_en_prod_res else {},
+            "real_phone_en_sealed_spatial": strip_error_examples(real_phone_en_sp_res) if real_phone_en_sp_res else {},
+            "real_phone_en_sealed_spatial_prod": strip_error_examples(real_phone_en_sp_prod_res) if real_phone_en_sp_prod_res else {},
             "jwtdv2_ro_test": strip_error_examples(jwtdv2_res) if jwtdv2_res else {},
             "jwtdv2_ro_test_prod": strip_error_examples(jwtdv2_prod_res) if jwtdv2_prod_res else {},
             "clean_v2_ro_phone_sealed": strip_error_examples(clean_v2_ro_res) if clean_v2_ro_res else {},
@@ -1398,6 +1490,25 @@ def main() -> None:
                 f"SAFETY CLEAN EN: Clean={safety_en_res['clean_acc']*100:.2f}% (n={safety_en_res['n']})",
                 flush=True,
             )
+            if gold_en_sp_res:
+                print(
+                    f"GOLD EN 300 SPATIAL: F0.5={gold_en_sp_res['f05']*100:.2f}% "
+                    f"P={gold_en_sp_res['precision']*100:.2f}% R={gold_en_sp_res['recall']*100:.2f}% "
+                    f"Top3={gold_en_sp_res.get('top3_recall', 0)*100:.2f}% Clean={gold_en_sp_res['clean_acc']*100:.2f}%",
+                    flush=True,
+                )
+            if safety_en_sp_res:
+                print(
+                    f"SAFETY CLEAN EN SPATIAL: Clean={safety_en_sp_res['clean_acc']*100:.2f}% (n={safety_en_sp_res['n']})",
+                    flush=True,
+                )
+            if real_phone_en_sp_res and "f05" in real_phone_en_sp_res:
+                print(
+                    f"REAL PHONE EN SPATIAL: F0.5={real_phone_en_sp_res['f05']*100:.2f}% "
+                    f"P={real_phone_en_sp_res['precision']*100:.2f}% R={real_phone_en_sp_res['recall']*100:.2f}% "
+                    f"Clean={real_phone_en_sp_res['clean_acc']*100:.2f}%",
+                    flush=True,
+                )
         if need_ro and gold_ro_res and tau_ro is not None:
             ro_km = gold_ro_res["kana_metrics"]
             print(

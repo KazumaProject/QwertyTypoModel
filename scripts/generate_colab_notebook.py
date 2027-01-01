@@ -73,7 +73,7 @@ import sys
 GITHUB_REPO_URL = "https://github.com/KazumaProject/QwertyTypoModel.git"
 GITHUB_BRANCH = "main"
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
-MODE = "{mode}"         # "medium", "full", "pilot", "ro_v3", or "ro_v3_smoke"
+MODE = "{mode}"         # "medium", "full", "pilot", "ro_v3", "ro_v3_smoke", "v3", or "v3_smoke"
 PATH_PREFIX = "{path_prefix}"  # explicit prefix (keeps prior versions untouched)
 LEAK_POLICY = "external" # "external" keeps everyday core words learnable while isolating Val + external/sealed tests
 OVERWRITE = False       # set True to atomically replace existing prefix ONLY AFTER 8-Gate QA passes
@@ -242,7 +242,7 @@ try:
     run_streamed(build_cmd, cwd=str(work_dir))
 
     # 7. Full-shard (100%) remote stream-audit back from HF + MANIFEST SHA-256 verification
-    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v2_15m", "full": "v1", "ro_v3_smoke": "ro_v3_smoke", "ro_v3": "ro_v3_12m"}.get(MODE, "v2_15m")
+    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v2_15m", "full": "v1", "ro_v3_smoke": "ro_v3_smoke", "ro_v3": "ro_v3_12m", "v3_smoke": "v3_smoke", "v3": "v3_24m"}.get(MODE, "v2_15m")
     run_streamed(
         [
             sys.executable,
@@ -304,6 +304,16 @@ def main() -> None:
             title="# Sumire QWERTY Romaji v3 Corpus Builder (12M RO + `left_ctx_kana`, HF-Native)",
             extra_bullet="- **Workflow**: `MODE = 'ro_v3'` (`ro_v3_12m`: **12M RO rows** with `left_ctx_kana`, boosted conversational Ja mix: 15% `oasst2-33k-ja` + 35% `magpie-sft-v1.0` + 50% FineWeb-2 `jpn_Jpan`, EN skipped).",
             runtime_note="- **Recommended Runtime**: Colab **CPU High-RAM** (approx. 0.3 CU/h, 8-12 vCPU, approx. 50-80 min for `ro_v3`). GPU is NOT needed.",
+        ),
+    )
+    _write_and_check(
+        NB_DIR / "build_sumire_qwerty_v3_corpus_colab.ipynb",
+        build_notebook(
+            mode="v3",
+            path_prefix="v3_24m",
+            title="# Sumire QWERTY EN+RO v3 Corpus Builder (12M EN + 12M RO, HF-Native)",
+            extra_bullet="- **Workflow**: `MODE = 'v3'` (`v3_24m`: **12M EN** w/ non-empty `val_en` left_ctx & 15% `oasst2` + 30% `ultrachat_200k` MIT + 55% FineWeb + **12M RO** w/ `left_ctx_kana` & context-pair `val_ro`, 15% `oasst2-33k-ja` + 35% `magpie-sft-v1.0` + 50% FineWeb-2 `jpn_Jpan`).",
+            runtime_note="- **Recommended Runtime**: Colab **CPU High-RAM** (approx. 0.3 CU/h, 8-12 vCPU, approx. 70-95 min / ~0.4-0.6 CU for `v3_24m`). GPU is NOT needed.",
         ),
     )
 

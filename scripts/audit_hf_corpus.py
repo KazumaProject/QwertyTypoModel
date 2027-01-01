@@ -48,6 +48,8 @@ MODE_MIN_FLOORS: dict[str, dict[str, int]] = {
     "full": {"en_rows": 30_000_000, "ro_rows": 15_000_000, "val_en_rows": 20_000, "val_ro_rows": 20_000},
     "ro_v3_smoke": {"en_rows": 0, "ro_rows": 3_000, "val_en_rows": 0, "val_ro_rows": 500},
     "ro_v3": {"en_rows": 0, "ro_rows": 12_000_000, "val_en_rows": 0, "val_ro_rows": 15_000},
+    "v3_smoke": {"en_rows": 6_000, "ro_rows": 3_000, "val_en_rows": 500, "val_ro_rows": 500},
+    "v3": {"en_rows": 12_000_000, "ro_rows": 12_000_000, "val_en_rows": 15_000, "val_ro_rows": 15_000},
 }
 
 
@@ -221,7 +223,8 @@ def main() -> None:
             )
             print(f"[AUDIT] External eval isolation loaded: EN_texts={len(ext_en_texts):,}, RO_kana={len(ext_ro_kana):,}", flush=True)
 
-        ro_context_dedup = bool(manifest.get("ro_context_dedup", manifest_mode in ("ro_v3", "ro_v3_smoke")))
+        ro_context_dedup = bool(manifest.get("ro_context_dedup", manifest_mode in ("ro_v3", "ro_v3_smoke", "v3", "v3_smoke")))
+        en_val_nonempty_ctx = bool(manifest.get("en_val_nonempty_ctx", manifest_mode in ("v3", "v3_smoke")))
         report = run_qa_audit_on_iterables(
             en_rows_iter=_stream_hf_parquet_shards(
                 args.hf_repo, en_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files,
@@ -243,6 +246,7 @@ def main() -> None:
             external_ro_kana=ext_ro_kana,
             leak_policy=manifest_leak_policy,
             ro_context_dedup=ro_context_dedup,
+            en_val_nonempty_ctx=en_val_nonempty_ctx,
         )
 
         manifest_ok = (

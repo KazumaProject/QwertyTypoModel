@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Optional, Sequence
 
 from .resources import (
+    KNOWN_EN_MISSPELLINGS_DENY,
     UNAMBIGUOUS_CONTRACTION_DROPS,
     load_ja_common_words,
 )
@@ -310,11 +311,113 @@ _EN_COGNITIVE_RULES: tuple[tuple[str, str], ...] = (
     ("restaurant", "restaraunt"),
     ("questionnaire", "questionaire"),
     ("questionnaire", "questionnare"),
+    # Additional CC0 common misspellings aligned with KNOWN_EN_MISSPELLINGS_DENY
+    ("argument", "arguement"),
+    ("achieve", "acheive"),
+    ("across", "accross"),
+    ("address", "adress"),
+    ("aggressive", "agressive"),
+    ("amateur", "amature"),
+    ("apparent", "apparant"),
+    ("basically", "basicly"),
+    ("bizarre", "bizzare"),
+    ("coming", "comming"),
+    ("completely", "completly"),
+    ("conscious", "concious"),
+    ("curiosity", "curiousity"),
+    ("deceive", "decieve"),
+    ("dilemma", "dilemna"),
+    ("disappear", "disapear"),
+    ("existence", "existance"),
+    ("familiar", "familar"),
+    ("finally", "finaly"),
+    ("foreign", "foriegn"),
+    ("forty", "fourty"),
+    ("forward", "foward"),
+    ("further", "futher"),
+    ("grateful", "greatful"),
+    ("guard", "gaurd"),
+    ("happened", "happend"),
+    ("harass", "harrass"),
+    ("hierarchy", "heirarchy"),
+    ("hygiene", "hygeine"),
+    ("ignorance", "ignorence"),
+    ("independence", "independance"),
+    ("intelligence", "inteligence"),
+    ("interrupt", "interupt"),
+    ("irresistible", "irresistable"),
+    ("knowledge", "knowlege"),
+    ("liaison", "liason"),
+    ("library", "libary"),
+    ("lonely", "lonley"),
+    ("millennium", "millenium"),
+    ("misspell", "mispell"),
+    ("niece", "neice"),
+    ("noticeable", "noticable"),
+    ("occasion", "occassion"),
+    ("occurrence", "occurance"),
+    ("opportunity", "oppertunity"),
+    ("parliament", "parliment"),
+    ("particularly", "particulary"),
+    ("peculiar", "pecular"),
+    ("perceive", "percieve"),
+    ("permanent", "permanant"),
+    ("persistent", "persistant"),
+    ("piece", "peice"),
+    ("possession", "posession"),
+    ("precede", "preceed"),
+    ("preferred", "prefered"),
+    ("presence", "presance"),
+    ("pronunciation", "pronounciation"),
+    ("prove", "proove"),
+    ("really", "realy"),
+    ("recommend", "reccommend"),
+    ("ridiculous", "rediculous"),
+    ("relevant", "relavant"),
+    ("remember", "rember"),
+    ("repetition", "repitition"),
+    ("resistance", "resistence"),
+    ("responsibility", "responsability"),
+    ("sense", "sence"),
+    ("sentence", "sentance"),
+    ("separately", "seperately"),
+    ("seize", "sieze"),
+    ("similar", "similer"),
+    ("sincerely", "sincerly"),
+    ("speech", "speach"),
+    ("strength", "strenght"),
+    ("succeed", "succede"),
+    ("surprise", "suprise"),
+    ("surprise", "surprize"),
+    ("temperature", "temperture"),
+    ("tendency", "tendancy"),
+    ("together", "togehter"),
+    ("tongue", "tounge"),
+    ("transferred", "transfered"),
+    ("twelfth", "twelth"),
+    ("tyranny", "tyrany"),
+    ("unnecessary", "unecessary"),
+    ("usually", "usally"),
+    ("vacuum", "vacume"),
+    ("vegetable", "vegtable"),
+    ("vehicle", "vehical"),
+    ("vengeance", "vengence"),
+    ("visible", "visable"),
+    ("wherever", "whereever"),
+    ("writing", "writeing"),
+    ("writing", "writting"),
+    # General morphological / phonetic patterns (guarded by real-word overcorrection check)
     ("able", "ible"),
     ("ible", "able"),
+    ("itive", "ative"),
+    ("ative", "itive"),
     ("tion", "sion"),
     ("ance", "ence"),
     ("ence", "ance"),
+    ("ci", "si"),
+    ("ce", "se"),
+    ("ely", "ly"),
+    ("ment", "mant"),
     ("ph", "f"),
     ("kn", "n"),
     ("wr", "r"),
@@ -638,6 +741,32 @@ def _inject_two_edits(s: str, rng: random.Random, is_romaji: bool) -> Optional[s
     return _inject_single_substitution(mid, rng) if mid else None
 
 
+def _inject_short_en_two_edits(
+    s: str,
+    rng: random.Random,
+    *,
+    subs_only: bool = False,
+) -> Optional[str]:
+    """Apply 2 realistic mobile fat-finger edits to short 3-5 letter English words."""
+    if len(s) < 3:
+        return None
+    if subs_only or len(s) == 3 or rng.random() < 0.70:
+        idxs = [i for i, ch in enumerate(s) if ch in QWERTY_NEIGHBORS]
+        if len(idxs) < 2:
+            return None
+        p1, p2 = rng.sample(idxs, 2)
+        r1 = sample_qwerty_neighbor(s[p1], rng)
+        r2 = sample_qwerty_neighbor(s[p2], rng)
+        if not r1 or not r2 or r1 == s[p1] or r2 == s[p2]:
+            return None
+        chars = list(s)
+        chars[p1] = r1
+        chars[p2] = r2
+        return "".join(chars)
+    mid = _inject_single_substitution(s, rng)
+    return _inject_single_transposition(mid, rng) if mid else None
+
+
 def _inject_en_cognitive(word: str, rng: random.Random) -> Optional[str]:
     """Inject realistic cognitive spelling error or unambiguous contraction apostrophe drop in English."""
     # Apostrophe omission ONLY for unambiguous non-word contractions (don't -> dont, can't -> cant),
@@ -647,18 +776,21 @@ def _inject_en_cognitive(word: str, rng: random.Random) -> Optional[str]:
         if cand != word and cand in UNAMBIGUOUS_CONTRACTION_DROPS:
             return cand
 
-    # Exact or substring rule matches
-    matches: list[str] = []
+    # Exact or substring rule matches (prefer exact common misspellings 80% of the time)
+    exact_matches: list[str] = []
+    sub_matches: list[str] = []
     for pat, repl in _EN_COGNITIVE_RULES:
         if pat == word:
-            matches.append(repl)
-        elif len(pat) <= 4 and pat in word and len(word) >= 5:
+            exact_matches.append(repl)
+        elif len(pat) <= 5 and pat in word and len(word) >= 5:
             idx = word.find(pat)
             cand = word[:idx] + repl + word[idx + len(pat) :]
             if cand != word:
-                matches.append(cand)
-    if matches:
-        return rng.choice(matches)
+                sub_matches.append(cand)
+    if exact_matches and (not sub_matches or rng.random() < 0.80):
+        return rng.choice(exact_matches)
+    if sub_matches:
+        return rng.choice(sub_matches)
 
     # Double consonant add/drop (occurred -> occured, until -> untill)
     for i in range(1, len(word) - 1):
@@ -765,7 +897,7 @@ def _sample_biased_touch(
     return estimate_qwerty_2d(tx, ty, src_ch)
 
 
-def simulate_ro_spatial_features(
+def simulate_qwerty_spatial_features(
     src: str,
     tags: Sequence[str],
     rng: random.Random,
@@ -844,6 +976,9 @@ def simulate_ro_spatial_features(
     return alt1_ids, alt2_ids, feats
 
 
+simulate_ro_spatial_features = simulate_qwerty_spatial_features
+
+
 def generate_en_sample(
     word: str,
     left_ctx: str,
@@ -855,6 +990,8 @@ def generate_en_sample(
     max_retries: int = 8,
     leak_guard: Optional["EvalLeakGuard"] = None,
     ambig_ctx_free_typos: Optional[frozenset[str]] = None,
+    enable_v5_spatial: bool = False,
+    spatial_dropout_prob: float = 0.25,
 ) -> list[NoisySample]:
     """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid English training sample(s).
 
@@ -864,12 +1001,47 @@ def generate_en_sample(
       - Adaptive context dropout + `ambig_ctx_free_typos`: short/colliding typos (`dae`, `lst`,
         `shae`, `eay`) keep `left_ctx` when available (contextual multi-target disambiguation)
         and retry for an unambiguous edit when truly sentence-start (`left_ctx == ""`).
+      - When `enable_v5_spatial=True` (`KTV5`): attaches realistic 2D QWERTY touch features,
+        unlocks spatial-guided `sub_2d` typos that collide with rare dictionary prefixes, and
+        adds short-word (3-5 char) fat-finger multi-edit training samples.
     """
-    eff_drop_p = min(context_dropout_prob, 0.15) if len(word) <= 5 else context_dropout_prob
+    eff_drop_p = min(context_dropout_prob, 0.12) if len(word) <= 5 else context_dropout_prob
     eff_ctx = "" if (not left_ctx or rng.random() < eff_drop_p) else left_ctx
     # Post-dropout eval protection: NEVER drop a valid left_ctx to "" if ("", word) is held out in Gold/Val!
     if leak_guard is not None and not eff_ctx and left_ctx and leak_guard.is_en_word_empty_ctx_blocked(word):
         eff_ctx = left_ctx
+    has_spatial_this_sample = enable_v5_spatial and (rng.random() >= spatial_dropout_prob)
+
+    def _attach_en_spatial(
+        src_s: str,
+        tgt_s: str,
+        tags_s: list[str],
+        cat_s: str,
+        ctx_s: str,
+        *,
+        force_keep_spatial: bool = False,
+        force_drop_spatial: bool = False,
+    ) -> NoisySample:
+        if not enable_v5_spatial:
+            return NoisySample(src_s, tgt_s, tags_s, cat_s, ctx_s, "en")
+        if force_drop_spatial:
+            drop_p = 1.0
+        elif has_spatial_this_sample or force_keep_spatial:
+            drop_p = 0.0
+        else:
+            drop_p = 1.0
+        a1, a2, sf = simulate_qwerty_spatial_features(src_s, tags_s, rng, spatial_dropout_prob=drop_p)
+        return NoisySample(
+            src=src_s,
+            tgt=tgt_s,
+            tags=tags_s,
+            category=cat_s,
+            left_ctx=ctx_s,
+            mode="en",
+            alt1_ids=a1,
+            alt2_ids=a2,
+            spatial_feats=sf,
+        )
 
     def _safe_clean(target_word: str, cat: str) -> list[NoisySample]:
         use_ctx = eff_ctx
@@ -878,7 +1050,7 @@ def generate_en_sample(
                 use_ctx = left_ctx
             else:
                 return []
-        return [NoisySample(target_word, target_word, [KEEP_TAG] * (len(target_word) + 1), cat, use_ctx, "en")]
+        return [_attach_en_spatial(target_word, target_word, [KEEP_TAG] * (len(target_word) + 1), cat, use_ctx)]
 
     # Guard words are mostly Clean ($KEEP) to protect proper nouns/brands/abbreviations
     if is_guard:
@@ -887,29 +1059,31 @@ def generate_en_sample(
 
     is_contraction = "'" in word and word.replace("'", "") in UNAMBIGUOUS_CONTRACTION_DROPS
 
-    # Choose category according to Pilot v2 target mix (boosted `$APPEND_*` omit & diversified multi)
+    # Choose category according to target mix (legacy v2 vs v5 spatial+context)
+    clean_cut = 0.19 if enable_v5_spatial else 0.20
+    prefix_cut = 0.28 if enable_v5_spatial else 0.29
     r = rng.random()
-    if r < 0.20:
+    if r < clean_cut:
         return _safe_clean(word, "clean")
-    if r < 0.29:
+    if r < prefix_cut:
         # Clean Prefix (mid-typing protection): strictly len >= 3 and NEVER emit a contraction drop
-        # (`canteen[:4] == "cant"`, `whose[:4] == "whos"`) that collides with `cant -> can't` / `whos -> who's`!
+        # or a known misspelling (`beautifull`, `carefull`, `successfull`, `untill`, `comming`)!
         # For contractions, explicitly protect stems before apostrophe (`doesn`, `didn`, `hasn`, ...) 50% of the time.
         if len(word) >= 5:
             if is_contraction and rng.random() < 0.50:
                 apos_idx = word.find("'")
                 if apos_idx >= 3:
                     stem = word[:apos_idx]
-                    if stem not in UNAMBIGUOUS_CONTRACTION_DROPS:
+                    if stem not in UNAMBIGUOUS_CONTRACTION_DROPS and stem not in KNOWN_EN_MISSPELLINGS_DENY:
                         use_ctx = eff_ctx
                         if leak_guard is None or not leak_guard.is_en_sample_leaked(use_ctx, stem, stem):
-                            return [NoisySample(stem, stem, [KEEP_TAG] * (len(stem) + 1), "clean_prefix", use_ctx, "en")]
+                            return [_attach_en_spatial(stem, stem, [KEEP_TAG] * (len(stem) + 1), "clean_prefix", use_ctx)]
                         if not use_ctx and left_ctx and not leak_guard.is_en_sample_leaked(left_ctx, stem, stem):
-                            return [NoisySample(stem, stem, [KEEP_TAG] * (len(stem) + 1), "clean_prefix", left_ctx, "en")]
+                            return [_attach_en_spatial(stem, stem, [KEEP_TAG] * (len(stem) + 1), "clean_prefix", left_ctx)]
             for _ in range(max_retries):
                 cut = rng.randint(3, len(word) - 1)
                 pref = word[:cut]
-                if pref in UNAMBIGUOUS_CONTRACTION_DROPS:
+                if pref in UNAMBIGUOUS_CONTRACTION_DROPS or pref in KNOWN_EN_MISSPELLINGS_DENY:
                     continue
                 use_ctx = eff_ctx
                 if leak_guard is not None and leak_guard.is_en_sample_leaked(use_ctx, pref, pref):
@@ -917,7 +1091,7 @@ def generate_en_sample(
                         use_ctx = left_ctx
                     else:
                         continue
-                return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", use_ctx, "en")]
+                return [_attach_en_spatial(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", use_ctx)]
         return _safe_clean(word, "clean")
 
     # For 2-char words (`if`, `of`, `in`, `at`, `as`, `or`, `to`), ONLY allow cross-hand transposition
@@ -929,37 +1103,49 @@ def generate_en_sample(
                 if leak_guard is None or not leak_guard.is_en_sample_leaked(eff_ctx, swapped, word):
                     tags = compute_qwerty_edit_tags(swapped, word)
                     if tags is not None:
-                        return [NoisySample(swapped, word, tags, "swap", eff_ctx, "en")]
+                        return [_attach_en_spatial(swapped, word, tags, "swap", eff_ctx)]
         return _safe_clean(word, "clean")
 
-    # Noisy categories (remaining 71%) for len(word) >= 3.
+    # Noisy categories (remaining 71% legacy / 72% v5) for len(word) >= 3.
     # Strictly disable trailing-char omission (`allow_trailing=False`) because `word[:-1]` is a
     # valid mid-typing Clean Prefix (`movemen`, `underneat`, `celebrate`, `pound`)!
+    sub_cut = 0.30 if enable_v5_spatial else 0.28
+    swap_cut = 0.44 if enable_v5_spatial else 0.43
+    omit_cut = 0.67 if enable_v5_spatial else 0.69
+    ins_cut = 0.79 if enable_v5_spatial else 0.80
+    cog_cut = 0.89 if enable_v5_spatial else 0.92
+
     for attempt in range(max_retries):
         if attempt == 0 and is_contraction and rng.random() < 0.45:
             noisy = word.replace("'", "")
             cat_hint = "cognitive"
         else:
             nr = rng.random()
-            if nr < 0.28:
+            if nr < sub_cut:
                 noisy = _inject_single_substitution(word, rng)
                 cat_hint = "sub_2d"
-            elif nr < 0.43:
+            elif nr < swap_cut:
                 noisy = _inject_single_transposition(word, rng)
                 cat_hint = "swap"
-            elif nr < 0.69:
+            elif nr < omit_cut:
                 noisy = _inject_single_omission(word, rng, is_romaji=False, allow_trailing=False)
                 cat_hint = "omit"
-            elif nr < 0.80:
+            elif nr < ins_cut:
                 noisy = _inject_single_insertion(word, rng, is_romaji=False)
                 cat_hint = "ins"
-            elif nr < 0.92:
+            elif nr < cog_cut:
                 noisy = _inject_en_cognitive(word, rng)
                 cat_hint = "cognitive"
             else:
-                # Diversified Multi-edit (2 errors) on longer words
+                # Diversified Multi-edit (2 errors) on longer words (and short mobile fat-finger words in v5)
                 if len(word) >= 6:
                     noisy = _inject_two_edits(word, rng, is_romaji=False)
+                    cat_hint = "multi"
+                elif enable_v5_spatial and len(word) in (4, 5) and (has_spatial_this_sample or bool(eff_ctx)):
+                    noisy = _inject_short_en_two_edits(word, rng)
+                    cat_hint = "multi"
+                elif enable_v5_spatial and len(word) == 3 and has_spatial_this_sample and rng.random() < 0.35:
+                    noisy = _inject_short_en_two_edits(word, rng, subs_only=True)
                     cat_hint = "multi"
                 else:
                     noisy = _inject_single_substitution(word, rng)
@@ -969,29 +1155,42 @@ def generate_en_sample(
             continue
         # Rule B (Pure Zero-Exception Real-Word & Full-Length Clean-Prefix Guard):
         # 1) ALWAYS reject noisy strings colliding with ANY valid English word in `high_freq_en_words`.
-        # 2) Reject ANY noisy string colliding with `en_prefix_set` (full-length prefixes `hopefull`,
-        #    `populat`, `emotiona`, `chees`, `clos`, `comple` — except `teh`/`helo`) and trailing omissions.
+        # 2) Reject ANY noisy string colliding with `en_prefix_set` (except known misspellings,
+        #    spatial-guided sub_2d typos in v5, or `teh`/`helo`) and trailing omissions.
         is_unambiguous_contraction = (
             "'" in word
             and word.replace("'", "") == noisy
             and noisy in UNAMBIGUOUS_CONTRACTION_DROPS
         )
+        is_known_misspelling = noisy in KNOWN_EN_MISSPELLINGS_DENY
+        unlock_spatial_sub = enable_v5_spatial and has_spatial_this_sample and cat_hint == "sub_2d"
         if is_en_real_word_overcorrection(eff_ctx, noisy, word, high_freq_en_words):
             continue
         if not is_unambiguous_contraction:
             if len(noisy) < len(word) and word.startswith(noisy):
                 continue
-            if noisy not in ("teh", "helo") and noisy in en_prefix_set:
+            if (
+                noisy not in ("teh", "helo")
+                and not is_known_misspelling
+                and not unlock_spatial_sub
+                and noisy in en_prefix_set
+            ):
                 continue
 
         # Rule C (Context-Aware Multi-Target Disambiguation):
         # If `noisy` collides across >= 2 common English words in empty context (`dae`, `lst`, `shae`, `eay`),
         # keep `left_ctx` when available (contextual disambiguation); retry if truly sentence-start!
         use_ctx = eff_ctx
-        if not use_ctx and ambig_ctx_free_typos and noisy in ambig_ctx_free_typos and not is_unambiguous_contraction:
+        if (
+            not use_ctx
+            and ambig_ctx_free_typos
+            and noisy in ambig_ctx_free_typos
+            and not is_unambiguous_contraction
+            and not is_known_misspelling
+        ):
             if left_ctx:
                 use_ctx = left_ctx
-            else:
+            elif not unlock_spatial_sub:
                 continue
 
         passes = decompose_to_passes(noisy, word, max_passes=2)
@@ -1006,16 +1205,20 @@ def generate_en_sample(
             leak_guard.is_en_sample_leaked(use_ctx, step_src, step_tgt) for step_src, step_tgt, _ in passes
         ):
             continue
+        force_sp_p0 = unlock_spatial_sub or (
+            enable_v5_spatial and has_spatial_this_sample and len(word) == 3 and cat_hint == "multi"
+        )
         out: list[NoisySample] = []
-        for step_src, step_tgt, step_tags in passes:
+        for pass_idx, (step_src, step_tgt, step_tags) in enumerate(passes):
             out.append(
-                NoisySample(
-                    src=step_src,
-                    tgt=step_tgt,
-                    tags=step_tags,
-                    category=cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
-                    left_ctx=use_ctx,
-                    mode="en",
+                _attach_en_spatial(
+                    step_src,
+                    step_tgt,
+                    step_tags,
+                    cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
+                    use_ctx,
+                    force_keep_spatial=(pass_idx == 0 and force_sp_p0),
+                    force_drop_spatial=(pass_idx > 0),
                 )
             )
         return out

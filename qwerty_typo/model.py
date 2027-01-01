@@ -93,6 +93,17 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "d_ff": 768,
         "max_len": MAX_SEQ_LEN_RO,
     },
+    "en_v5_5mb": {
+        "task": "en",
+        "format": "ktv5",
+        "d_model": 256,
+        "n_heads": 8,
+        "num_layers": 6,
+        "d_ff": 1024,
+        "max_len": MAX_SEQ_LEN_EN,
+        "spatial_feat_dim": 4,
+        "max_left_ctx_chars": MAX_EN_LEFT_CTX_CHARS,
+    },
     "ro_v5_5mb": {
         "task": "ro",
         "format": "ktv5",
@@ -136,8 +147,13 @@ def ktv4_bin_filename_for_task(task: str) -> str:
 
 
 def bin_filename_for_model(task: str, spatial_feat_dim: int = 0) -> str:
-    if task == "ro" and spatial_feat_dim > 0:
-        return "model_qwerty_ro_v5_int8.bin"
+    if spatial_feat_dim > 0:
+        if task == "en":
+            return "model_qwerty_en_v5_int8.bin"
+        if task == "ro":
+            return "model_qwerty_ro_v5_int8.bin"
+        if task == "unified":
+            return "model_qwerty_v5_int8.bin"
     return ktv4_bin_filename_for_task(task)
 
 
@@ -1075,7 +1091,7 @@ def verify_ktv4_int8_parity(
     """Compare FP32 PyTorch logits vs exported `KTV4`/`KTV5` INT8 NumPy reference runner."""
     runner = KTV4Int8NumpyRunner(ktv4_bin_path)
     feat_dim = int(getattr(model, "spatial_feat_dim", 0))
-    use_ro_v5 = feat_dim > 0
+    has_spatial = feat_dim > 0
     assert runner.max_len == model.max_len, f"Header max_len mismatch: {runner.max_len} != {model.max_len}"
     assert runner.bos_id == model.bos_id, f"Header bos_id mismatch: {runner.bos_id} != {model.bos_id}"
     assert runner.spatial_feat_dim == feat_dim, f"Header spatial_feat_dim mismatch: {runner.spatial_feat_dim} != {feat_dim}"
@@ -1089,13 +1105,13 @@ def verify_ktv4_int8_parity(
     with torch.no_grad():
         for idx, (mode, left_ctx, src) in enumerate(sample_inputs):
             ids, edit_off, clipped = safe_encode_input(
-                mode, left_ctx, src, max_len=model.max_len, use_ro_v5=(mode == "ro" and use_ro_v5)
+                mode, left_ctx, src, max_len=model.max_len, use_ro_v5=(mode == "ro" and has_spatial)
             )
             seq_len = len(ids)
             inp = torch.tensor([ids], dtype=torch.long)
             mask = torch.ones_like(inp)
             sp_entry = spatial_inputs[idx] if (spatial_inputs is not None and idx < len(spatial_inputs)) else None
-            if use_ro_v5 and sp_entry is not None:
+            if has_spatial and sp_entry is not None:
                 a1_raw, a2_raw, f_raw = sp_entry
                 act_start = edit_off + 1
                 use_len = min(len(clipped), len(a1_raw), len(a2_raw), len(f_raw))

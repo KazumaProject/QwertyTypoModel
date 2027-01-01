@@ -30,6 +30,7 @@ from .noise import (
     generate_en_sample,
     generate_ro_sample,
     is_en_real_word_overcorrection,
+    simulate_qwerty_spatial_features,
 )
 from .qa import HIRAGANA_AND_LONG, is_valid_sha256_hex, verify_manifest_entry
 from .resources import (
@@ -40,6 +41,7 @@ from .resources import (
 from .romaji import kana_to_romaji, romaji_to_kana
 from .vocab import (
     CHAR_TO_ID,
+    KEEP_TAG,
     MAX_RO_INPUT_LEN,
     MAX_SEQ_LEN,
     PAD_TOKEN,
@@ -312,7 +314,7 @@ def load_corpus_split(
         except Exception as exc:
             raise RuntimeError(f"Failed to load external eval sets for leak_policy=external: {exc}") from exc
 
-    ro_val_ctx = bool(manifest.get("ro_context_dedup", manifest.get("mode") in ("ro_v3", "ro_v3_smoke")))
+    ro_val_ctx = bool(manifest.get("ro_context_dedup", manifest.get("mode") in ("ro_v3", "ro_v3_smoke", "v3", "v3_smoke")))
     train_leak_guard = build_eval_leak_guard(
         gold_en=gold_en,
         gold_ro=gold_ro,
@@ -424,6 +426,7 @@ class DynamicQwertyTrainDataset(Dataset):
         ro_long_concat_prob: float = 0.10,
         en_contraction_repeat: int = 3,
         context_dropout_prob: float = 0.35,
+        enable_en_v5_spatial: bool = False,
         enable_ro_v5_spatial: bool = False,
         spatial_dropout_prob: float = 0.25,
         real_en_samples: Optional[list[NoisySample]] = None,
@@ -446,6 +449,7 @@ class DynamicQwertyTrainDataset(Dataset):
         self.ja_valid_words = data.ja_valid_words
         self.leak_guard = data.train_leak_guard
         self.context_dropout_prob = context_dropout_prob
+        self.enable_en_v5_spatial = bool(enable_en_v5_spatial)
         self.enable_ro_v5_spatial = bool(enable_ro_v5_spatial)
         self.spatial_dropout_prob = float(spatial_dropout_prob)
         self.seed = seed
@@ -539,6 +543,8 @@ class DynamicQwertyTrainDataset(Dataset):
                 context_dropout_prob=self.context_dropout_prob,
                 leak_guard=self.leak_guard,
                 ambig_ctx_free_typos=self.ambig_ctx_free_typos,
+                enable_v5_spatial=self.enable_en_v5_spatial,
+                spatial_dropout_prob=self.spatial_dropout_prob,
             )
             if not samples:
                 fb_ctx, fb_word, fb_guard = self.en_rows[(en_src_idx + 1) % len(self.en_rows)]
@@ -552,17 +558,33 @@ class DynamicQwertyTrainDataset(Dataset):
                     context_dropout_prob=self.context_dropout_prob,
                     leak_guard=self.leak_guard,
                     ambig_ctx_free_typos=self.ambig_ctx_free_typos,
+                    enable_v5_spatial=self.enable_en_v5_spatial,
+                    spatial_dropout_prob=self.spatial_dropout_prob,
                 )
             if not samples:
                 ids, _, _ = safe_encode_input("en", "", "x", max_len=self.max_len)
+                if self.enable_en_v5_spatial:
+                    z = [0] * len(ids)
+                    zf = [(0.0, 0.0, 0.0, 0.0)] * len(ids)
+                    return ids, [-100] * len(ids), z, z, zf
                 return ids, [-100] * len(ids)
             sp = samples[0] if len(samples) == 1 else samples[rng.randrange(len(samples))]
             ids, edit_off, clipped = safe_encode_input("en", sp.left_ctx, sp.src, max_len=self.max_len)
             if clipped == sp.src and len(sp.tags) == len(clipped) + 1:
                 tag_ids = [TAG_TO_ID[t] for t in sp.tags]
             else:
-                tag_ids = [TAG_TO_ID["$KEEP"]] * (len(clipped) + 1)
+                tag_ids = [TAG_TO_ID[KEEP_TAG]] * (len(clipped) + 1)
             labels = ([-100] * edit_off) + tag_ids
+            if self.enable_en_v5_spatial:
+                lead = edit_off + 1
+                n_act = len(clipped)
+                a1_src = sp.alt1_ids if sp.alt1_ids is not None else [0] * n_act
+                a2_src = sp.alt2_ids if sp.alt2_ids is not None else [0] * n_act
+                sf_src = sp.spatial_feats if sp.spatial_feats is not None else [(0.0, 0.0, 0.0, 0.0)] * n_act
+                alt1_full = ([0] * lead) + list(a1_src[:n_act])
+                alt2_full = ([0] * lead) + list(a2_src[:n_act])
+                sf_full = ([(0.0, 0.0, 0.0, 0.0)] * lead) + list(sf_src[:n_act])
+                return ids, labels, alt1_full, alt2_full, sf_full
             return ids, labels
 
         if self._n_real_en > 0 and self._n_en <= idx < self._n_en + self._n_real_en:
@@ -573,10 +595,22 @@ class DynamicQwertyTrainDataset(Dataset):
                     use_ctx = ""
             ids, edit_off, clipped = safe_encode_input("en", use_ctx, sp.src, max_len=self.max_len)
             if clipped == sp.src and len(sp.tags) == len(clipped) + 1:
+                sp_tags = list(sp.tags)
                 tag_ids = [TAG_TO_ID[t] for t in sp.tags]
             else:
-                tag_ids = [TAG_TO_ID["$KEEP"]] * (len(clipped) + 1)
+                sp_tags = [KEEP_TAG] * (len(clipped) + 1)
+                tag_ids = [TAG_TO_ID[KEEP_TAG]] * (len(clipped) + 1)
             labels = ([-100] * edit_off) + tag_ids
+            if self.enable_en_v5_spatial:
+                lead = edit_off + 1
+                n_act = len(clipped)
+                a1_src, a2_src, sf_src = simulate_qwerty_spatial_features(
+                    clipped, sp_tags, rng, spatial_dropout_prob=self.spatial_dropout_prob
+                )
+                alt1_full = ([0] * lead) + list(a1_src[:n_act])
+                alt2_full = ([0] * lead) + list(a2_src[:n_act])
+                sf_full = ([(0.0, 0.0, 0.0, 0.0)] * lead) + list(sf_src[:n_act])
+                return ids, labels, alt1_full, alt2_full, sf_full
             return ids, labels
 
         local_idx = idx - self._n_en - self._n_real_en
@@ -919,6 +953,78 @@ def build_deterministic_ro_v5_val_cases(
                     "src": first.src,
                     "tgt": final_tgt,
                     "kana": romaji_to_kana(final_tgt),
+                    "spatial_input": sp_in,
+                }
+            )
+    return no_spatial, spatial
+
+
+def build_deterministic_en_v5_val_cases(
+    data: CorpusSplitData,
+    *,
+    val_seed: int = 202604,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build deterministic EN v5 validation cases: `(no_spatial_cases, touchscreen_spatial_cases)`."""
+    gold_only_guard = build_eval_leak_guard(gold_en=data.gold_en, gold_ro=[])
+    rng_no_sp = random.Random(val_seed)
+    rng_sp = random.Random(val_seed + 17)
+    no_spatial: list[dict[str, Any]] = []
+    spatial: list[dict[str, Any]] = []
+
+    for row in data.val_en_rows:
+        word = str(row["word"])
+        left_ctx = str(row.get("left_ctx") or "")
+        is_guard = bool(row.get("is_guard", False))
+
+        s_ns = generate_en_sample(
+            word=word,
+            left_ctx=left_ctx,
+            rng=rng_no_sp,
+            high_freq_en_words=data.clean_en_vocab,
+            en_prefix_set=data.en_prefix_set,
+            is_guard=is_guard,
+            context_dropout_prob=0.35,
+            leak_guard=gold_only_guard,
+            ambig_ctx_free_typos=data.ambig_ctx_free_typos,
+            enable_v5_spatial=True,
+            spatial_dropout_prob=1.0,
+        )
+        if s_ns:
+            first, final_tgt = s_ns[0], s_ns[-1].tgt
+            no_spatial.append(
+                {
+                    "mode": "en",
+                    "category": first.category.replace("_pass", ""),
+                    "left_ctx": first.left_ctx,
+                    "src": first.src,
+                    "tgt": final_tgt,
+                    "spatial_input": None,
+                }
+            )
+
+        s_sp = generate_en_sample(
+            word=word,
+            left_ctx=left_ctx,
+            rng=rng_sp,
+            high_freq_en_words=data.clean_en_vocab,
+            en_prefix_set=data.en_prefix_set,
+            is_guard=is_guard,
+            context_dropout_prob=0.35,
+            leak_guard=gold_only_guard,
+            ambig_ctx_free_typos=data.ambig_ctx_free_typos,
+            enable_v5_spatial=True,
+            spatial_dropout_prob=0.0,
+        )
+        if s_sp:
+            first, final_tgt = s_sp[0], s_sp[-1].tgt
+            sp_in = (first.alt1_ids, first.alt2_ids, first.spatial_feats) if first.spatial_feats is not None else None
+            spatial.append(
+                {
+                    "mode": "en",
+                    "category": first.category.replace("_pass", ""),
+                    "left_ctx": first.left_ctx,
+                    "src": first.src,
+                    "tgt": final_tgt,
                     "spatial_input": sp_in,
                 }
             )
