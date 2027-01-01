@@ -21,10 +21,10 @@ if str(REPO_ROOT) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from qwerty_typo.dataset import CorpusSplitData, DynamicQwertyTrainDataset
-from qwerty_typo.evaluator import compute_typo_metrics, katakana_to_hiragana
+from qwerty_typo.dataset import CorpusSplitData, DynamicQwertyTrainDataset, build_deterministic_ro_v5_val_cases, collate_qwerty_batch
+from qwerty_typo.evaluator import compute_typo_metrics, evaluate_cases_ktv4_int8, evaluate_cases_pytorch, katakana_to_hiragana
 from qwerty_typo.leak_guard import EvalLeakGuard
-from qwerty_typo.noise import NoisySample
+from qwerty_typo.noise import NoisySample, simulate_ro_spatial_features
 from qwerty_typo.model import (
     MODEL_PRESETS,
     KTV4Int8NumpyRunner,
@@ -43,9 +43,11 @@ from qwerty_typo.vocab import (
     BOS_RO_TOKEN,
     CHAR_TO_ID,
     KEEP_TAG,
+    MAX_RO_LEFT_CTX_CHARS,
     MAX_SEQ_LEN,
     MAX_SEQ_LEN_EN,
     MAX_SEQ_LEN_RO,
+    MAX_SEQ_LEN_RO_V5,
     TAG_TO_ID,
     TAG_VOCAB,
 )
@@ -130,6 +132,137 @@ def _check_split_preset_model(preset_name: str, device: torch.device, use_bf16: 
     assert ref_model() is None, f"[{preset_name}] Memory leak: QwertyTypoV4Model retained!"
 
 
+def _check_ro_v5_preset_model(device: torch.device, use_bf16: bool) -> None:
+    import random as _py_random
+
+    preset_name = "ro_v5_5mb"
+    cfg_p = MODEL_PRESETS[preset_name]
+    d_model = int(cfg_p["d_model"])
+    n_heads = int(cfg_p["n_heads"])
+    num_layers = int(cfg_p["num_layers"])
+    d_ff = int(cfg_p["d_ff"])
+    max_len = int(cfg_p["max_len"])
+    sp_dim = int(cfg_p["spatial_feat_dim"])
+    max_lctx = int(cfg_p["max_left_ctx_chars"])
+    assert d_model % 16 == 0 and d_ff % 16 == 0 and (d_model // n_heads) % 4 == 0
+    assert sp_dim == 4 and max_lctx == MAX_RO_LEFT_CTX_CHARS and max_len == MAX_SEQ_LEN_RO_V5
+
+    model = QwertyTypoV4Model(
+        d_model=d_model,
+        n_heads=n_heads,
+        num_layers=num_layers,
+        d_ff=d_ff,
+        max_len=max_len,
+        dropout=0.0,
+        task="ro",
+        spatial_feat_dim=sp_dim,
+        max_left_ctx_chars=max_lctx,
+    ).to(device)
+    assert model.bos_id == CHAR_TO_ID[BOS_RO_TOKEN]
+    assert model.alt_emb is not None and model.spatial_proj is not None
+
+    rng = _py_random.Random(77)
+    ids, off, clipped = safe_encode_input("ro", "kyouha", "arigatpu", max_len=max_len, use_ro_v5=True)
+    tags = [KEEP_TAG] * (len(clipped) + 1)
+    tags[8] = "$REPLACE_o"
+    a1_s, a2_s, sf_s = simulate_ro_spatial_features(clipped, tags, rng, spatial_dropout_prob=0.0)
+    lead = off + 1
+    a1_full = [0] * lead + a1_s
+    a2_full = [0] * lead + a2_s
+    sf_full = [(0.0, 0.0, 0.0, 0.0)] * lead + sf_s
+
+    inp = torch.tensor([ids], dtype=torch.long, device=device)
+    mask = torch.ones_like(inp)
+    alt1_t = torch.tensor([a1_full], dtype=torch.long, device=device)
+    alt2_t = torch.tensor([a2_full], dtype=torch.long, device=device)
+    sf_t = torch.tensor([sf_full], dtype=torch.float32, device=device)
+    labels = torch.full_like(inp, -100)
+    labels[0, off : off + len(clipped) + 1] = torch.tensor([TAG_TO_ID[t] for t in tags], dtype=torch.long, device=device)
+
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=-100)
+    if use_bf16 and device.type in ("cuda", "mps"):
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+            logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
+    else:
+        logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
+    loss = criterion(logits.float().reshape(-1, len(TAG_VOCAB)), labels.reshape(-1))
+    loss.backward()
+    for name, param in model.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all(), f"[ro_v5_5mb] Bad grad on {name}"
+        assert float(param.grad.detach().float().norm().item()) > 0.0, f"[ro_v5_5mb] Zero grad on {name}"
+
+    with tempfile.TemporaryDirectory(prefix="qwerty_ro_v5_5mb_") as td:
+        pt_path = Path(td) / "best_model.pt"
+        bin_path = Path(td) / "model_qwerty_ro_v5_int8.bin"
+        ckpt = {"model": model.state_dict(), "config": model.export_config()}
+        assert ckpt["config"]["format"] == "ktv5"
+        torch.save(ckpt, pt_path)
+        info = export_pt_to_ktv4_bin(pt_path, bin_path)
+        size_mb = float(info["ktv4_bin_mb"])
+        assert 4.5 <= size_mb <= 5.5, f"[ro_v5_5mb] Expected 4.5-5.5 MB, got {size_mb} MB"
+        assert info["format"] == "ktv5" and info["spatial_feat_dim"] == 4 and info["max_left_ctx_chars"] == 24
+
+        samples_nosp = [("ro", "", "watasihagenki"), ("ro", "kyouha", "konnnitiha"), ("ro", "", "arigatpu")]
+        parity_nosp = verify_ktv4_int8_parity(model, bin_path, samples_nosp)
+        assert parity_nosp["int8_top1_tag_parity"] >= 0.90, f"[ro_v5_5mb] Low no-spatial parity: {parity_nosp}"
+
+        sp_inputs = []
+        for _, _, src_s in samples_nosp:
+            a1, a2, sf = simulate_ro_spatial_features(src_s, [KEEP_TAG] * (len(src_s) + 1), rng, spatial_dropout_prob=0.0)
+            sp_inputs.append((a1, a2, sf))
+        parity_sp = verify_ktv4_int8_parity(model, bin_path, samples_nosp, spatial_inputs=sp_inputs)
+        assert parity_sp["int8_top1_tag_parity"] >= 0.90, f"[ro_v5_5mb] Low spatial parity: {parity_sp}"
+
+        runner = KTV4Int8NumpyRunner(bin_path)
+        ref_runner = weakref.ref(runner)
+        # Ensure evaluator KTV5 path works end-to-end with spatial inputs
+        eval_cases = [
+            {"mode": "ro", "category": "clean", "left_ctx": "kyouha", "src": "arigatou", "tgt": "arigatou",
+             "spatial_input": simulate_ro_spatial_features("arigatou", [KEEP_TAG] * 9, rng, spatial_dropout_prob=0.0)},
+        ]
+        _ = evaluate_cases_ktv4_int8(runner, eval_cases, mode="ro", tau=0.80, max_passes=1)
+        model.to(device)
+        _ = evaluate_cases_pytorch(model, eval_cases, mode="ro", device=device, tau=0.80, use_bf16=use_bf16, compute_top3=False)
+        del runner
+        gc.collect()
+        assert ref_runner() is None, "[ro_v5_5mb] Memory leak: KTV4Int8NumpyRunner retained!"
+
+        print(
+            f"  [ro_v5_5mb] params={ckpt['config']['num_params']:,} size={size_mb:.3f}MB "
+            f"parity_nosp={parity_nosp['int8_top1_tag_parity']:.4f} parity_sp={parity_sp['int8_top1_tag_parity']:.4f}: PASSED"
+        )
+
+    # Also test 5-tuple DynamicQwertyTrainDataset + 6-tuple collate + dual Val builder
+    v5_data = CorpusSplitData(
+        en_rows=[],
+        ro_rows=[("きょうは", "ありがとう", False), ("あした", "よろしくおねがいします", False)],
+        val_en_rows=[],
+        val_ro_rows=[{"left_ctx_kana": "きょうは", "kana": "ありがとうございます", "is_guard": False}],
+        gold_en=[],
+        gold_ro=[],
+        clean_en_vocab=frozenset(),
+        en_prefix_set=frozenset(),
+        ambig_ctx_free_typos=frozenset(),
+        high_freq_kana=frozenset(),
+        ja_valid_words=frozenset({"ありがとう"}),
+        train_leak_guard=EvalLeakGuard(),
+        manifest={},
+    )
+    ds_v5 = DynamicQwertyTrainDataset(v5_data, task="ro", max_len=max_len, enable_ro_v5_spatial=True)
+    items = [ds_v5[0], ds_v5[1]]
+    assert all(len(it) == 5 for it in items)
+    batch = collate_qwerty_batch(items)
+    assert len(batch) == 6 and batch[5].shape[-1] == 4
+    ns_val, sp_val = build_deterministic_ro_v5_val_cases(v5_data, val_seed=202604)
+    assert len(ns_val) == 1 and len(sp_val) == 1 and ns_val[0]["spatial_input"] is None and sp_val[0]["spatial_input"] is not None
+
+    ref_model = weakref.ref(model)
+    ref_ds = weakref.ref(ds_v5)
+    del model, ckpt, logits, loss, inp, mask, alt1_t, alt2_t, sf_t, labels, ds_v5, items, batch, v5_data
+    gc.collect()
+    assert ref_model() is None and ref_ds() is None, "[ro_v5_5mb] Memory leak: model or dataset retained!"
+
+
 def main() -> None:
     torch.manual_seed(1234)
     np.random.seed(1234)
@@ -146,10 +279,11 @@ def main() -> None:
         use_bf16 = False
     print(f"[1] Training unit test device={device}, use_bf16={use_bf16}")
 
-    # [2] Split EN (`en_v4_2mb`) & RO (`ro_v4_2mb`) BF16 grad flow, NEON alignment, size, parity, WeakRef leak check
+    # [2] Split EN (`en_v4_2mb`) & RO (`ro_v4_2mb`) + RO v5 (`ro_v5_5mb`, KTV5) BF16 grad flow, NEON alignment, size, parity, WeakRef leak check
     _check_split_preset_model("en_v4_2mb", device, use_bf16)
     _check_split_preset_model("ro_v4_2mb", device, use_bf16)
-    print("[2] Split EN/RO preset BF16 grad flow, KTV4 size (1.5-2.5MB), parity & WeakRef checks: PASSED")
+    _check_ro_v5_preset_model(device, use_bf16)
+    print("[2] Split EN/RO (KTV4 1.5-2.5MB) & RO v5 (KTV5 4.5-5.5MB) BF16 grad flow, parity & WeakRef checks: PASSED")
 
     # [3] Unified tiny forward/backward + ALL trainable parameter non-zero finite gradient check
     model = QwertyTypoV4Model(d_model=64, n_heads=4, num_layers=2, d_ff=128, dropout=0.0, task="unified").to(device)

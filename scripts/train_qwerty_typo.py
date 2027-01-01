@@ -46,12 +46,14 @@ if str(REPO_ROOT) not in sys.path:
 from qwerty_typo.dataset import (
     DynamicQwertyTrainDataset,
     LengthBucketBatchSampler,
+    build_deterministic_ro_v5_val_cases,
     build_deterministic_val_cases,
     collate_qwerty_batch,
     load_corpus_split,
     load_real_en_keystroke_train_samples,
 )
 from qwerty_typo.evaluator import (
+    attach_deterministic_ro_spatial,
     build_clean_safety_suite,
     evaluate_cases_ktv4_int8,
     evaluate_cases_production_pytorch,
@@ -70,12 +72,13 @@ from qwerty_typo.model import (
     MODEL_PRESETS,
     KTV4Int8NumpyRunner,
     QwertyTypoV4Model,
+    bin_filename_for_model,
     default_preset_for_task,
     export_pt_to_ktv4_bin,
-    ktv4_bin_filename_for_task,
     resolve_decoder_params,
     verify_ktv4_int8_parity,
 )
+from qwerty_typo.noise import simulate_ro_spatial_features
 from qwerty_typo.vocab import (
     CHAR_VOCAB,
     DELETE_TAG,
@@ -368,6 +371,7 @@ def _write_model_card(out_dir: Path, config: dict[str, Any], report: dict[str, A
         tau_parts.append(f"`tau_ro={report.get('tau_ro')}` (`{report.get('decoder_params_ro')}`)")
     tau_line = ", ".join(tau_parts)
 
+    fmt_label = str(config.get("format", "ktv4")).upper()
     readme = f"""---
 license: apache-2.0
 language:
@@ -376,15 +380,15 @@ tags:
 - ime
 - qwerty
 - typo-correction
-- ktv4
+- {fmt_label.lower()}
 - int8
 - {task}
 ---
 
-# Sumire QWERTY {title_map.get(task, task)} Typo Correction Model (`KTV4`)
+# Sumire QWERTY {title_map.get(task, task)} Typo Correction Model (`{fmt_label}`)
 
 - **Task / Preset**: `{task}` / `{report.get('preset', 'custom')}` (`bos_id={config.get('bos_id')}`, binary=`{report.get('ktv4_bin_filename', '')}`)
-- **Architecture**: {config['num_layers']}-layer Pre-LN Transformer Encoder (`d_model={config['d_model']}`, `n_heads={config['n_heads']}`, `d_ff={config['d_ff']}`, `max_len={config['max_len']}`, **{config['num_params']:,} params**, **{ktv4.get('ktv4_bin_mb', '?')} MB INT8 `KTV4`**)
+- **Architecture**: {config['num_layers']}-layer Pre-LN Transformer Encoder (`d_model={config['d_model']}`, `n_heads={config['n_heads']}`, `d_ff={config['d_ff']}`, `max_len={config['max_len']}`, `spatial_feat_dim={config.get('spatial_feat_dim', 0)}`, `max_left_ctx_chars={config.get('max_left_ctx_chars', 0)}`, **{config['num_params']:,} params**, **{ktv4.get('ktv4_bin_mb', '?')} MB INT8 `{fmt_label}`**)
 - **Vocab**: `char_vocab={config['vocab_size']}`, `tag_vocab={config['num_tags']}`
 - **Corpus**: `{report.get('corpus_repo')}/{report.get('corpus_prefix')}` (`git_sha={report.get('git_sha', '')[:8]}`)
 - **Calibrated Thresholds (Val-only sweep)**: {tau_line}
@@ -395,7 +399,7 @@ tags:
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 {table_rows}
 
-- **KTV4 INT8 Parity**: top-1 tag agreement `{parity.get('int8_top1_tag_parity', 0)*100:.2f}%`, decoded string agreement `{parity.get('int8_decoded_str_parity', 0)*100:.2f}%`.
+- **{fmt_label} INT8 Parity**: top-1 tag agreement `{parity.get('int8_top1_tag_parity', 0)*100:.2f}%`, decoded string agreement `{parity.get('int8_decoded_str_parity', 0)*100:.2f}%`.
 """
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
 
@@ -469,7 +473,10 @@ def main() -> None:
     num_layers = args.num_layers if args.num_layers > 0 else int(preset_cfg["num_layers"])
     d_ff = args.d_ff if args.d_ff > 0 else int(preset_cfg["d_ff"])
     max_len = args.max_len if args.max_len > 0 else int(preset_cfg["max_len"])
-    ktv4_bin_name = ktv4_bin_filename_for_task(task)
+    spatial_feat_dim = int(preset_cfg.get("spatial_feat_dim", 0))
+    max_left_ctx_chars = int(preset_cfg.get("max_left_ctx_chars", 0))
+    is_ro_v5 = task == "ro" and spatial_feat_dim > 0
+    ktv4_bin_name = bin_filename_for_model(task, spatial_feat_dim)
 
     if task == "en":
         lr = args.lr if args.lr > 0 else 1e-3
@@ -483,7 +490,7 @@ def main() -> None:
         append_w = args.append_loss_weight if args.append_loss_weight > 0 else 2.6
         ro_repeat = args.ro_repeat if args.ro_repeat > 0 else 1
     elif task == "ro":
-        lr = args.lr if args.lr > 0 else 1e-3
+        lr = args.lr if args.lr > 0 else (8e-4 if is_ro_v5 else 1e-3)
         edit_w = args.edit_loss_weight if args.edit_loss_weight > 0 else 1.5
         del_w = args.delete_loss_weight if args.delete_loss_weight > 0 else (
             args.delete_swap_loss_weight if args.delete_swap_loss_weight > 0 else 1.5
@@ -515,6 +522,7 @@ def main() -> None:
         use_bf16 = False
     print(
         f"[CFG] task={task} preset={preset_name} bin={ktv4_bin_name} lr={lr} "
+        f"spatial_feat_dim={spatial_feat_dim} max_left_ctx_chars={max_left_ctx_chars} "
         f"weights=(edit={edit_w}, del={del_w}, swap={swap_w}, append={append_w}) "
         f"ema_decay={args.ema_decay} ro_repeat={ro_repeat} ro_long_concat={args.ro_long_concat_prob} "
         f"en_contr_rep={args.en_contraction_repeat}",
@@ -546,11 +554,21 @@ def main() -> None:
             flush=True,
         )
 
-        val_en_cases, val_ro_cases = build_deterministic_val_cases(data, task=task, val_seed=202604)
-        print(
-            f"[VAL] Materialized internal deterministic Val: EN={len(val_en_cases):,}, RO={len(val_ro_cases):,}",
-            flush=True,
-        )
+        val_ro_spatial_cases: list[dict[str, Any]] = []
+        if is_ro_v5:
+            val_en_cases = []
+            val_ro_cases, val_ro_spatial_cases = build_deterministic_ro_v5_val_cases(data, val_seed=202604)
+            print(
+                f"[VAL] Materialized RO v5 internal deterministic Val: "
+                f"RO_no_spatial={len(val_ro_cases):,}, RO_spatial={len(val_ro_spatial_cases):,}",
+                flush=True,
+            )
+        else:
+            val_en_cases, val_ro_cases = build_deterministic_val_cases(data, task=task, val_seed=202604)
+            print(
+                f"[VAL] Materialized internal deterministic Val: EN={len(val_en_cases):,}, RO={len(val_ro_cases):,}",
+                flush=True,
+            )
 
         real_en_samples = []
         rk_repo = (
@@ -579,6 +597,7 @@ def main() -> None:
             ro_repeat=ro_repeat,
             ro_long_concat_prob=args.ro_long_concat_prob,
             en_contraction_repeat=args.en_contraction_repeat,
+            enable_ro_v5_spatial=is_ro_v5,
             real_en_samples=real_en_samples,
             real_en_repeat=args.real_en_repeat,
             seed=args.seed,
@@ -586,7 +605,7 @@ def main() -> None:
         est_lens = train_ds.estimated_lengths()
         sampler = LengthBucketBatchSampler(est_lens, batch_size=args.batch_size, seed=args.seed)
 
-        # 2. Build KTV4-compatible model
+        # 2. Build KTV4/KTV5-compatible model
         model = QwertyTypoV4Model(
             d_model=d_model,
             n_heads=n_heads,
@@ -595,11 +614,14 @@ def main() -> None:
             max_len=max_len,
             dropout=args.dropout,
             task=task,
+            spatial_feat_dim=spatial_feat_dim,
+            max_left_ctx_chars=max_left_ctx_chars,
         ).to(device)
         config = model.export_config()
         print(
-            f"[MODEL] QwertyTypoV4Model[{task}] params={config['num_params']:,} "
-            f"(L={num_layers}, d={d_model}, H={n_heads}, d_ff={d_ff}, max_len={max_len}, bos_id={config['bos_id']})",
+            f"[MODEL] QwertyTypoV4Model[{task}/{config['format']}] params={config['num_params']:,} "
+            f"(L={num_layers}, d={d_model}, H={n_heads}, d_ff={d_ff}, max_len={max_len}, "
+            f"bos_id={config['bos_id']}, spatial_feat_dim={spatial_feat_dim}, max_left_ctx_chars={max_left_ctx_chars})",
             flush=True,
         )
 
@@ -673,9 +695,13 @@ def main() -> None:
         if args.resume and ckpt_last.is_file():
             ckpt = torch.load(ckpt_last, map_location=device, weights_only=False)
             ckpt_cfg = ckpt.get("config", {})
-            for k in ("task", "bos_id", "vocab_size", "num_tags", "d_model", "n_heads", "num_layers", "d_ff", "max_len"):
+            for k in (
+                "task", "bos_id", "vocab_size", "num_tags", "d_model", "n_heads",
+                "num_layers", "d_ff", "max_len", "spatial_feat_dim", "max_left_ctx_chars",
+            ):
                 expected = config[k]
-                actual = ckpt_cfg.get(k, "unified" if k == "task" else -1)
+                default_val: Any = "unified" if k == "task" else (0 if k in ("spatial_feat_dim", "max_left_ctx_chars") else -1)
+                actual = ckpt_cfg.get(k, default_val)
                 if actual != expected:
                     raise RuntimeError(
                         f"Checkpoint config mismatch on {k}: ckpt={actual!r} vs current={expected!r}. "
@@ -704,12 +730,17 @@ def main() -> None:
         grad_flow_info: Optional[dict[str, Any]] = None
         epoch_history: list[dict[str, Any]] = []
         val_en_mon = val_en_cases[: min(2_000, len(val_en_cases))]
-        if len(val_ro_cases) > 2_000:
-            long_ro = [c for c in val_ro_cases if str(c.get("category", "")).startswith("long_")]
-            std_ro = [c for c in val_ro_cases if not str(c.get("category", "")).startswith("long_")]
-            val_ro_mon = std_ro[: max(0, 2_000 - len(long_ro))] + long_ro
+        if is_ro_v5:
+            val_ro_mon = val_ro_cases[: min(1_000, len(val_ro_cases))]
+            val_ro_sp_mon = val_ro_spatial_cases[: min(1_000, len(val_ro_spatial_cases))]
         else:
-            val_ro_mon = list(val_ro_cases)
+            val_ro_sp_mon = []
+            if len(val_ro_cases) > 2_000:
+                long_ro = [c for c in val_ro_cases if str(c.get("category", "")).startswith("long_")]
+                std_ro = [c for c in val_ro_cases if not str(c.get("category", "")).startswith("long_")]
+                val_ro_mon = std_ro[: max(0, 2_000 - len(long_ro))] + long_ro
+            else:
+                val_ro_mon = list(val_ro_cases)
         mon_dp_en = resolve_decoder_params(mode="en", tau=0.80)
         mon_dp_ro = resolve_decoder_params(mode="ro", tau=0.80)
         non_blk = device.type == "cuda"
@@ -736,7 +767,15 @@ def main() -> None:
             total_loss = 0.0
             steps = resume_step_in_epoch
             steps_run = 0
-            for input_ids, attention_mask, labels in loader:
+            for batch in loader:
+                if len(batch) == 6:
+                    input_ids, attention_mask, labels, alt1_ids, alt2_ids, spatial_feats = batch
+                    alt1_ids = alt1_ids.to(device, non_blocking=non_blk)
+                    alt2_ids = alt2_ids.to(device, non_blocking=non_blk)
+                    spatial_feats = spatial_feats.to(device, non_blocking=non_blk)
+                else:
+                    input_ids, attention_mask, labels = batch
+                    alt1_ids = alt2_ids = spatial_feats = None
                 input_ids = input_ids.to(device, non_blocking=non_blk)
                 attention_mask = attention_mask.to(device, non_blocking=non_blk)
                 labels = labels.to(device, non_blocking=non_blk)
@@ -744,7 +783,10 @@ def main() -> None:
                 optimizer.zero_grad(set_to_none=True)
                 if use_bf16 and device.type in ("cuda", "mps"):
                     with torch.amp.autocast(device.type, dtype=torch.bfloat16):
-                        logits = model(input_ids, attention_mask)
+                        logits = model(
+                            input_ids, attention_mask,
+                            alt1_ids=alt1_ids, alt2_ids=alt2_ids, spatial_feats=spatial_feats,
+                        )
                     loss = criterion(logits.float().reshape(-1, len(TAG_VOCAB)), labels.reshape(-1))
                     loss.backward()
                     if args.verify_grad_flow and grad_flow_info is None:
@@ -754,7 +796,10 @@ def main() -> None:
                     optimizer.step()
                 elif use_fp16 and device.type == "cuda":
                     with torch.amp.autocast("cuda", dtype=torch.float16):
-                        logits = model(input_ids, attention_mask)
+                        logits = model(
+                            input_ids, attention_mask,
+                            alt1_ids=alt1_ids, alt2_ids=alt2_ids, spatial_feats=spatial_feats,
+                        )
                     loss = criterion(logits.float().reshape(-1, len(TAG_VOCAB)), labels.reshape(-1))
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
@@ -765,7 +810,10 @@ def main() -> None:
                     scaler.step(optimizer)
                     scaler.update()
                 else:
-                    logits = model(input_ids, attention_mask)
+                    logits = model(
+                        input_ids, attention_mask,
+                        alt1_ids=alt1_ids, alt2_ids=alt2_ids, spatial_feats=spatial_feats,
+                    )
                     loss = criterion(logits.float().reshape(-1, len(TAG_VOCAB)), labels.reshape(-1))
                     loss.backward()
                     if args.verify_grad_flow and grad_flow_info is None:
@@ -810,7 +858,9 @@ def main() -> None:
             # Monitor & checkpoint best strictly using EMA weights (when enabled) on internal Val ONLY
             m_en: dict[str, Any] = {}
             m_ro: dict[str, Any] = {}
+            m_ro_sp: dict[str, Any] = {}
             ro_k: dict[str, Any] = {}
+            ro_sp_k: dict[str, Any] = {}
             ema_backup = ema.swap_into(model) if ema is not None else None
             try:
                 if need_en:
@@ -844,13 +894,38 @@ def main() -> None:
                         compute_top3=False,
                     )
                     ro_k = m_ro["kana_metrics"]
+                    if is_ro_v5 and val_ro_sp_mon:
+                        m_ro_sp = evaluate_cases_pytorch(
+                            model,
+                            val_ro_sp_mon,
+                            mode="ro",
+                            device=device,
+                            tau=mon_dp_ro["tau"],
+                            max_keep_prob=mon_dp_ro["max_keep_prob"],
+                            del_tau=mon_dp_ro["del_tau"],
+                            two_axis_max_keep=mon_dp_ro["two_axis_max_keep"],
+                            two_axis_min_top1=mon_dp_ro["two_axis_min_top1"],
+                            batch_size=args.batch_size,
+                            use_bf16=use_bf16,
+                            compute_top3=False,
+                        )
+                        ro_sp_k = m_ro_sp["kana_metrics"]
 
                 if task == "en":
                     val_score = 0.70 * m_en["f05"] + 0.30 * m_en["clean_acc"]
                     val_msg = f"ValEN F0.5={m_en['f05']*100:.2f}% Clean={m_en['clean_acc']*100:.2f}%"
                 elif task == "ro":
-                    val_score = 0.70 * ro_k["kana_f05"] + 0.30 * ro_k["kana_clean_acc"]
-                    val_msg = f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
+                    nosp_score = 0.70 * ro_k["kana_f05"] + 0.30 * ro_k["kana_clean_acc"]
+                    if is_ro_v5 and ro_sp_k:
+                        sp_score = 0.70 * ro_sp_k["kana_f05"] + 0.30 * ro_sp_k["kana_clean_acc"]
+                        val_score = 0.50 * nosp_score + 0.50 * sp_score
+                        val_msg = (
+                            f"ValRO_NoSp(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}% | "
+                            f"ValRO_Spatial(kana) F0.5={ro_sp_k['kana_f05']*100:.2f}% Clean={ro_sp_k['kana_clean_acc']*100:.2f}%"
+                        )
+                    else:
+                        val_score = nosp_score
+                        val_msg = f"ValRO(kana) F0.5={ro_k['kana_f05']*100:.2f}% Clean={ro_k['kana_clean_acc']*100:.2f}%"
                 else:
                     val_score = (
                         0.35 * m_en["f05"]
@@ -897,6 +972,9 @@ def main() -> None:
             if need_ro:
                 ep_rec["val_ro_kana_f05"] = ro_k["kana_f05"]
                 ep_rec["val_ro_kana_clean"] = ro_k["kana_clean_acc"]
+                if ro_sp_k:
+                    ep_rec["val_ro_spatial_kana_f05"] = ro_sp_k["kana_f05"]
+                    ep_rec["val_ro_spatial_kana_clean"] = ro_sp_k["kana_clean_acc"]
             epoch_history.append(ep_rec)
             print(
                 f"Epoch {epoch+1:02d}/{args.epochs} ({dt:.1f}s, {steps} steps) | loss={avg_loss:.4f} | "
@@ -945,8 +1023,9 @@ def main() -> None:
             tau_en = dp_en["tau"]
             config["decoder_params_en"] = dp_en
         if need_ro:
+            ro_calib_cases = (val_ro_cases + val_ro_spatial_cases) if is_ro_v5 else val_ro_cases
             dp_ro, val_ro_sweep = sweep_decoder_params_on_val(
-                model, val_ro_cases, mode="ro", device=device, batch_size=args.batch_size, use_bf16=use_bf16
+                model, ro_calib_cases, mode="ro", device=device, batch_size=args.batch_size, use_bf16=use_bf16
             )
             tau_ro = dp_ro["tau"]
             config["decoder_params_ro"] = dp_ro
@@ -963,12 +1042,15 @@ def main() -> None:
         )
         val_en_full: dict[str, Any] = {}
         val_ro_full: dict[str, Any] = {}
+        val_ro_spatial_full: dict[str, Any] = {}
         gold_en_res: dict[str, Any] = {}
         gold_ro_res: dict[str, Any] = {}
+        gold_ro_sp_res: dict[str, Any] = {}
         gold_en_prod_res: dict[str, Any] = {}
         gold_ro_prod_res: dict[str, Any] = {}
         safety_en_res: dict[str, Any] = {}
         safety_ro_res: dict[str, Any] = {}
+        safety_ro_sp_res: dict[str, Any] = {}
         safety_en_prod_res: dict[str, Any] = {}
         safety_ro_prod_res: dict[str, Any] = {}
         jfleg_res: dict[str, Any] = {}
@@ -978,6 +1060,7 @@ def main() -> None:
         jwtdv2_res: dict[str, Any] = {}
         jwtdv2_prod_res: dict[str, Any] = {}
         clean_v2_ro_res: dict[str, Any] = {}
+        clean_v2_ro_sp_res: dict[str, Any] = {}
         clean_v2_ro_prod_res: dict[str, Any] = {}
         official_en_res: dict[str, Any] = {}
         official_ja_res: dict[str, Any] = {}
@@ -1066,6 +1149,8 @@ def main() -> None:
                 use_bf16=use_bf16,
             )
             val_ro_full = evaluate_cases_pytorch(model, val_ro_cases, **ro_kw)
+            if is_ro_v5 and val_ro_spatial_cases:
+                val_ro_spatial_full = evaluate_cases_pytorch(model, val_ro_spatial_cases, **ro_kw)
             gold_ro_res = evaluate_cases_pytorch(model, data.gold_ro, **ro_kw)
             gold_ro_prod_res = evaluate_cases_production_pytorch(
                 model, data.gold_ro, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
@@ -1074,6 +1159,11 @@ def main() -> None:
             safety_ro_prod_res = evaluate_cases_production_pytorch(
                 model, clean_ro_suite, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
             )
+            if is_ro_v5:
+                gold_ro_sp_cases = attach_deterministic_ro_spatial(data.gold_ro, seed=202605)
+                gold_ro_sp_res = evaluate_cases_pytorch(model, gold_ro_sp_cases, **ro_kw)
+                safety_ro_sp_cases = attach_deterministic_ro_spatial(clean_ro_suite, seed=202606)
+                safety_ro_sp_res = evaluate_cases_pytorch(model, safety_ro_sp_cases, compute_top3=False, **ro_kw)
 
             if not args.skip_jwtdv2:
                 try:
@@ -1097,6 +1187,10 @@ def main() -> None:
                 try:
                     c2_cases = fetch_clean_v2_ro_phone_test_cases(token=hf_token)
                     clean_v2_ro_res = evaluate_cases_pytorch(model, c2_cases, **ro_kw)
+                    if is_ro_v5:
+                        clean_v2_ro_sp_res = evaluate_cases_pytorch(
+                            model, attach_deterministic_ro_spatial(c2_cases, seed=202607), **ro_kw
+                        )
                     clean_v2_ro_prod_res = evaluate_cases_production_pytorch(
                         model, c2_cases, mode="ro", device=device, decoder_params=dp_ro, batch_size=args.batch_size, use_bf16=use_bf16,
                     )
@@ -1157,6 +1251,29 @@ def main() -> None:
             two_axis_max_keep=primary_dp["two_axis_max_keep"],
             two_axis_min_top1=primary_dp["two_axis_min_top1"],
         )
+        parity_spatial_info: dict[str, Any] = {}
+        if is_ro_v5:
+            import random as _py_random
+            sp_rng = _py_random.Random(202605)
+            sp_parity_samples: list[tuple[str, str, str]] = []
+            sp_parity_inputs: list[Any] = []
+            for c in ro_strat[:30]:
+                s_src = str(c["src"])
+                sp_tags = ["$KEEP"] * (len(s_src) + 1)
+                a1, a2, sf = simulate_ro_spatial_features(s_src, sp_tags, sp_rng, spatial_dropout_prob=0.0)
+                sp_parity_samples.append(("ro", "kyouha", s_src))
+                sp_parity_inputs.append((a1, a2, sf))
+            parity_spatial_info = verify_ktv4_int8_parity(
+                model,
+                ktv4_path,
+                sp_parity_samples,
+                tau=primary_dp["tau"],
+                max_keep_prob=primary_dp["max_keep_prob"],
+                del_tau=primary_dp["del_tau"],
+                two_axis_max_keep=primary_dp["two_axis_max_keep"],
+                two_axis_min_top1=primary_dp["two_axis_min_top1"],
+                spatial_inputs=sp_parity_inputs,
+            )
         # Also evaluate the actual INT8 binary directly on stratified 60-sample Gold slices (clean + all typo types!)
         int8_runner = KTV4Int8NumpyRunner(ktv4_path)
         int8_gold_en_60 = (
@@ -1218,13 +1335,16 @@ def main() -> None:
             "val_ro_sweep": val_ro_sweep,
             "val_en_full": strip_error_examples(val_en_full) if val_en_full else {},
             "val_ro_full": strip_error_examples(val_ro_full) if val_ro_full else {},
+            "val_ro_spatial_full": strip_error_examples(val_ro_spatial_full) if val_ro_spatial_full else {},
             "gold_en_300": strip_error_examples(gold_en_res) if gold_en_res else {},
             "gold_en_300_prod": strip_error_examples(gold_en_prod_res) if gold_en_prod_res else {},
             "gold_ro_300": strip_error_examples(gold_ro_res) if gold_ro_res else {},
+            "gold_ro_300_spatial": strip_error_examples(gold_ro_sp_res) if gold_ro_sp_res else {},
             "gold_ro_300_prod": strip_error_examples(gold_ro_prod_res) if gold_ro_prod_res else {},
             "safety_clean_en": strip_error_examples(safety_en_res) if safety_en_res else {},
             "safety_clean_en_prod": strip_error_examples(safety_en_prod_res) if safety_en_prod_res else {},
             "safety_clean_ro": strip_error_examples(safety_ro_res) if safety_ro_res else {},
+            "safety_clean_ro_spatial": strip_error_examples(safety_ro_sp_res) if safety_ro_sp_res else {},
             "safety_clean_ro_prod": strip_error_examples(safety_ro_prod_res) if safety_ro_prod_res else {},
             "jfleg_real_en": strip_error_examples(jfleg_res) if jfleg_res else {},
             "jfleg_real_en_prod": strip_error_examples(jfleg_prod_res) if jfleg_prod_res else {},
@@ -1233,12 +1353,14 @@ def main() -> None:
             "jwtdv2_ro_test": strip_error_examples(jwtdv2_res) if jwtdv2_res else {},
             "jwtdv2_ro_test_prod": strip_error_examples(jwtdv2_prod_res) if jwtdv2_prod_res else {},
             "clean_v2_ro_phone_sealed": strip_error_examples(clean_v2_ro_res) if clean_v2_ro_res else {},
+            "clean_v2_ro_phone_sealed_spatial": strip_error_examples(clean_v2_ro_sp_res) if clean_v2_ro_sp_res else {},
             "clean_v2_ro_phone_sealed_prod": strip_error_examples(clean_v2_ro_prod_res) if clean_v2_ro_prod_res else {},
             "official_en_benchmarks": official_en_res,
             "official_ja_benchmarks": official_ja_res,
             "official_ja_benchmarks_prod": official_ja_prod_res,
             "ktv4_export": ktv4_info,
             "ktv4_int8_parity": parity_info,
+            "ktv5_int8_spatial_parity": parity_spatial_info,
             "ktv4_int8_gold_en_60": int8_gold_en_60,
             "ktv4_int8_gold_ro_60": int8_gold_ro_60,
         }
@@ -1288,6 +1410,19 @@ def main() -> None:
                 f"SAFETY CLEAN RO: KanaClean={safety_ro_res['kana_metrics']['kana_clean_acc']*100:.2f}% (n={safety_ro_res['n']})",
                 flush=True,
             )
+            if gold_ro_sp_res:
+                gsp_km = gold_ro_sp_res["kana_metrics"]
+                print(
+                    f"GOLD RO 300 SPATIAL: Kana F0.5={gsp_km['kana_f05']*100:.2f}% "
+                    f"P={gsp_km['kana_precision']*100:.2f}% R={gsp_km['kana_recall']*100:.2f}% "
+                    f"Top3={gold_ro_sp_res.get('top3_recall', 0)*100:.2f}% KanaClean={gsp_km['kana_clean_acc']*100:.2f}%",
+                    flush=True,
+                )
+            if safety_ro_sp_res:
+                print(
+                    f"SAFETY CLEAN RO SPATIAL: KanaClean={safety_ro_sp_res['kana_metrics']['kana_clean_acc']*100:.2f}% (n={safety_ro_sp_res['n']})",
+                    flush=True,
+                )
         if official_ja_res:
             for sname, sres in official_ja_res.items():
                 km = sres.get("kana_metrics", {})
@@ -1296,12 +1431,20 @@ def main() -> None:
                     f"KanaFPR={km.get('kana_fpr', 0)*100:.2f}%",
                     flush=True,
                 )
+        fmt_label = str(config.get("format", "ktv4")).upper()
         print(
-            f"KTV4 INT8 ({ktv4_bin_name}, {ktv4_info['ktv4_bin_mb']} MB, bos_id={ktv4_info['bos_id']}, max_len={ktv4_info['max_len']}): "
+            f"{fmt_label} INT8 ({ktv4_bin_name}, {ktv4_info['ktv4_bin_mb']} MB, bos_id={ktv4_info['bos_id']}, max_len={ktv4_info['max_len']}): "
             f"tag_parity={parity_info['int8_top1_tag_parity']*100:.2f}% "
             f"str_parity={parity_info['int8_decoded_str_parity']*100:.2f}%",
             flush=True,
         )
+        if parity_spatial_info:
+            print(
+                f"{fmt_label} INT8 SPATIAL+CTX PARITY: "
+                f"tag_parity={parity_spatial_info['int8_top1_tag_parity']*100:.2f}% "
+                f"str_parity={parity_spatial_info['int8_decoded_str_parity']*100:.2f}%",
+                flush=True,
+            )
 
         if args.hf_model_repo:
             _upload_model_artifacts_to_hf(args.out_dir, args.hf_model_repo, args.hf_model_prefix, hf_token, ktv4_bin_name)

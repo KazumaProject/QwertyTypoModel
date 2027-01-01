@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -134,6 +135,7 @@ def run_qa_audit_on_iterables(
     external_en_texts: Iterable[str] = (),
     external_ro_kana: Iterable[str] = (),
     leak_policy: str = "strict_gold",
+    ro_context_dedup: bool = False,
 ) -> dict[str, Any]:
     """Run all 8 automated QA gates streaming across 100% of ALL rows.
 
@@ -164,6 +166,7 @@ def run_qa_audit_on_iterables(
         external_en_texts=ext_en_list,
         external_ro_kana=ext_ro_list,
         exclude_gold=exclude_gold,
+        ro_val_context_pairs=ro_context_dedup,
     )
     # Independent read-only audit guard to verify generated dynamic outputs independently
     audit_guard = build_eval_leak_guard(
@@ -176,6 +179,7 @@ def run_qa_audit_on_iterables(
         external_en_texts=ext_en_list,
         external_ro_kana=ext_ro_list,
         exclude_gold=exclude_gold,
+        ro_val_context_pairs=ro_context_dedup,
     )
 
     # --- Streaming pass over 100% of EN rows ---
@@ -225,10 +229,13 @@ def run_qa_audit_on_iterables(
     # --- Streaming pass over 100% of RO rows ---
     ro_total = 0
     ro_bad_chars = 0
+    ro_ctx_bad_chars = 0
+    ro_ctx_nonempty = 0
     ro_roundtrip_fail = 0
     ro_leaks = 0
     ro_dups = 0
     ro_seen_hashes: set[bytes] = set()
+    ro_kana_counts: Counter[str] = Counter()
     ro_len_buckets: Counter[int] = Counter()
     ro_archaic_hits: Counter[str] = Counter()
     archaic_patterns = ("わたくし", "こんにち", "にっぽん")
@@ -238,6 +245,11 @@ def run_qa_audit_on_iterables(
     for row in ro_rows_iter:
         ro_total += 1
         k = row["kana"]
+        lck = str(row.get("left_ctx_kana") or "")
+        if lck:
+            ro_ctx_nonempty += 1
+            if any(ch not in HIRAGANA_AND_LONG for ch in lck):
+                ro_ctx_bad_chars += 1
         if not k or any(ch not in HIRAGANA_AND_LONG for ch in k):
             ro_bad_chars += 1
         else:
@@ -252,13 +264,14 @@ def run_qa_audit_on_iterables(
             if len(k) <= 4 and len(high_freq_kana_list) < 50_000:
                 high_freq_kana_list.add(k)
         ro_len_buckets[int(row.get("len_bucket", -1))] += 1
+        ro_kana_counts[k] += 1
 
-        h = _pair_hash(k)
+        h = _pair_hash(lck, k) if ro_context_dedup else _pair_hash(k)
         if h in ro_seen_hashes:
             ro_dups += 1
         else:
             ro_seen_hashes.add(h)
-        if leak_guard.is_ro_leaked(k):
+        if (leak_guard.is_ro_ctx_leaked(lck, k) if ro_context_dedup else leak_guard.is_ro_leaked(k)):
             ro_leaks += 1
         _reservoir_push(ro_reservoir, row, ro_total, res_cap, rng)
 
@@ -271,7 +284,11 @@ def run_qa_audit_on_iterables(
         if val_en_rows
         else 0
     )
-    val_ro_dups = val_ro_n - len({r["kana"] for r in val_ro_rows}) if val_ro_rows else 0
+    val_ro_dups = (
+        (val_ro_n - len({(str(r.get("left_ctx_kana") or ""), r["kana"]) for r in val_ro_rows}) if ro_context_dedup else val_ro_n - len({r["kana"] for r in val_ro_rows}))
+        if val_ro_rows
+        else 0
+    )
     gold_only_guard = build_eval_leak_guard(gold_en=gold_en, gold_ro=gold_ro)
     val_en_vs_gold_leaks = (
         sum(1 for r in val_en_rows if gold_only_guard.is_en_leaked(r.get("left_ctx", ""), r.get("word") or r["tgt"]))
@@ -295,18 +312,21 @@ def run_qa_audit_on_iterables(
         "all_passed": True,
     }
 
+    en_enabled = expected_en_min > 0 or en_total > 0
+
     # --- Gate 0: Completeness & Non-Empty Count Gate ---
     gate0_pass = (
-        en_total >= max(1, expected_en_min)
+        ((not en_enabled) or en_total >= max(1, expected_en_min))
         and ro_total >= max(1, expected_ro_min)
-        and val_en_n >= expected_val_en_min
+        and ((not en_enabled) or val_en_n >= expected_val_en_min)
         and val_ro_n >= expected_val_ro_min
     )
     report["gates"]["gate0_completeness"] = {
         "passed": gate0_pass,
         "audited_full_corpus_integrity": True,
+        "en_enabled": en_enabled,
         "en_rows": en_total,
-        "expected_en_min": max(1, expected_en_min),
+        "expected_en_min": expected_en_min if not en_enabled else max(1, expected_en_min),
         "ro_rows": ro_total,
         "expected_ro_min": max(1, expected_ro_min),
         "val_en_rows": val_en_n,
@@ -317,22 +337,22 @@ def run_qa_audit_on_iterables(
 
     # --- Gate 2: Character & Lexicon Integrity (100% of rows) ---
     gate2_pass = (
-        en_total > 0
+        ((not en_enabled) or (en_total > 0 and en_bad_chars == 0 and en_oov == 0 and en_deny_hits == 0 and en_ctx_bad == 0))
         and ro_total > 0
-        and en_bad_chars == 0
-        and en_oov == 0
-        and en_deny_hits == 0
-        and en_ctx_bad == 0
         and ro_bad_chars == 0
+        and ro_ctx_bad_chars == 0
         and ro_roundtrip_fail == 0
     )
     report["gates"]["gate2_integrity"] = {
         "passed": gate2_pass,
+        "en_enabled": en_enabled,
         "en_bad_chars": en_bad_chars,
         "en_oov": en_oov,
         "en_deny_hits": en_deny_hits,
         "en_ctx_bad": en_ctx_bad,
         "ro_bad_chars": ro_bad_chars,
+        "ro_ctx_bad_chars": ro_ctx_bad_chars,
+        "ro_ctx_nonempty": ro_ctx_nonempty,
         "ro_kana_romaji_roundtrip_fail": ro_roundtrip_fail,
         "ro_archaic_hits": dict(ro_archaic_hits),
     }
@@ -342,17 +362,34 @@ def run_qa_audit_on_iterables(
     top100_share = top100_total / max(1, en_total)
     unique_en_words = len(en_word_counts)
     en_ctx_nonempty_ratio = en_ctx_nonempty / max(1, en_total)
+    unique_ro_kana = len(ro_kana_counts)
+    ro_top100_share = sum(c for _, c in ro_kana_counts.most_common(100)) / max(1, ro_total)
+    ro_kana_counts.clear()
+    ro_dist_ok = (not ro_context_dedup) or (
+        ro_top100_share <= 0.15 and (ro_total < 500_000 or unique_ro_kana >= 30_000)
+    )
     gate3_pass = (
-        en_total > 0
-        and top100_share <= 0.15
-        and (en_total < 50_000 or unique_en_words >= 15_000)
+        (
+            (not en_enabled)
+            or (
+                en_total > 0
+                and top100_share <= 0.15
+                and (en_total < 50_000 or unique_en_words >= 15_000)
+            )
+        )
+        and ro_dist_ok
     )
     report["gates"]["gate3_distribution"] = {
         "passed": gate3_pass,
+        "en_enabled": en_enabled,
         "unique_en_words": unique_en_words,
         "en_top100_share": round(top100_share, 4),
         "en_ctx_nonempty_ratio": round(en_ctx_nonempty_ratio, 4),
         "en_tier_counts": dict(sorted(en_tier_counts.items())),
+        "ro_context_dedup": ro_context_dedup,
+        "unique_ro_kana": unique_ro_kana,
+        "ro_top100_share": round(ro_top100_share, 4),
+        "ro_ctx_nonempty_ratio": round(ro_ctx_nonempty / max(1, ro_total), 4),
         "ro_len_buckets": dict(sorted(ro_len_buckets.items())),
     }
 
@@ -426,6 +463,37 @@ def run_qa_audit_on_iterables(
             if len(sample_noisy_ro) < 60 and sp.src != sp.tgt:
                 sample_noisy_ro.append({"kana": row["kana"], "src": sp.src, "tgt": sp.tgt, "cat": sp.category})
 
+    # Additional KTV5 spatial + left-context QA check when `ro_context_dedup` is enabled
+    v5_roundtrip_fail = 0
+    v5_spatial_bad = 0
+    v5_checked = 0
+    if ro_context_dedup and ro_reservoir:
+        n_v5_test = min(2_000, len(ro_reservoir))
+        for row in rng.sample(ro_reservoir, n_v5_test):
+            samples_v5 = generate_ro_sample(
+                kana=row["kana"],
+                rng=rng,
+                high_freq_kana_words=high_freq_kana,
+                is_guard=bool(row.get("is_guard", False)),
+                leak_guard=leak_guard,
+                ja_valid_words=ja_valid_words,
+                left_ctx_kana=str(row.get("left_ctx_kana") or ""),
+                enable_v5_spatial=True,
+            )
+            for sp in samples_v5:
+                v5_checked += 1
+                if apply_qwerty_tags(sp.src, sp.tags) != sp.tgt:
+                    v5_roundtrip_fail += 1
+                if sp.spatial_feats is None or len(sp.spatial_feats) != len(sp.src):
+                    v5_spatial_bad += 1
+                else:
+                    for tup in sp.spatial_feats:
+                        if len(tup) != 4 or any((not math.isfinite(x)) or x < 0.0 or x > 1.0 for x in tup):
+                            v5_spatial_bad += 1
+                            break
+                if audit_guard.is_ro_sample_leaked(sp.src, sp.tgt, left_ctx_ro=sp.left_ctx):
+                    gen_ro_eval_overlap += 1
+
     # Check Gold EN benchmark itself contains 0 real-word auto-rewrite targets
     # AND contraction drops are 100% disjoint from `clean_en_vocab` (no `cant`/`wont`/`ive` clash!)
     gold_en_real_word_rewrites = sum(
@@ -433,9 +501,11 @@ def run_qa_audit_on_iterables(
     )
     contraction_vocab_overlap = len(UNAMBIGUOUS_CONTRACTION_DROPS & clean_en_vocab)
     gate4_pass = (
-        n_en_test > 0
+        ((not en_enabled) or n_en_test > 0)
         and n_ro_test > 0
         and roundtrip_fail == 0
+        and v5_roundtrip_fail == 0
+        and v5_spatial_bad == 0
         and equiv_ro_collision == 0
         and ctx_free_en_collision == 0
         and en_real_word_overcorrection == 0
@@ -447,6 +517,9 @@ def run_qa_audit_on_iterables(
         "passed": gate4_pass,
         "tested_en": n_en_test,
         "tested_ro": n_ro_test,
+        "v5_checked": v5_checked,
+        "v5_roundtrip_fail": v5_roundtrip_fail,
+        "v5_spatial_bad": v5_spatial_bad,
         "roundtrip_fail": roundtrip_fail,
         "equiv_romaji_collision": equiv_ro_collision,
         "ctx_free_en_real_word_collision": ctx_free_en_collision,
@@ -626,12 +699,8 @@ def run_qa_audit_on_iterables(
     en_dyn_cov = round(len(en_pool) / max(1, en_total), 4)
     ro_dyn_cov = round(len(ro_pool) / max(1, ro_total), 4)
     gate7_pass = (
-        en_total_grp > 0
+        ((not en_enabled) or (en_total_grp > 0 and short_en_count <= 55 and en_ambig_rate <= 0.0002 and en_conflict_rate <= 0.0020 and en_max_tgts <= 5))
         and ro_total_grp > 0
-        and short_en_count <= 55
-        and en_ambig_rate <= 0.0002
-        and en_conflict_rate <= 0.0020
-        and en_max_tgts <= 5
         and ro_ambig_rate <= 0.0002
         and ro_true_conflict_rate <= 0.0005
     )
@@ -699,6 +768,7 @@ def run_qa_audit_on_records(
     external_en_texts: Iterable[str] = (),
     external_ro_kana: Iterable[str] = (),
     leak_policy: str = "strict_gold",
+    ro_context_dedup: bool = False,
 ) -> dict[str, Any]:
     """Run all 8 automated QA gates on in-memory records."""
     return run_qa_audit_on_iterables(
@@ -717,4 +787,5 @@ def run_qa_audit_on_records(
         external_en_texts=external_en_texts,
         external_ro_kana=external_ro_kana,
         leak_policy=leak_policy,
+        ro_context_dedup=ro_context_dedup,
     )

@@ -295,7 +295,7 @@ def _build_ja_colloquial_and_loanword_guards() -> tuple[tuple[str, bool], ...]:
         "ありがとう", "ありがとうございます", "ありがとうございました",
         "おはよう", "おはようございます", "こんにちは", "こんばんは",
         "すみません", "すいません", "ごめんなさい", "おつかれさま", "おつかれさまです", "おつかれさまでした",
-        "よろしく", "よろしくお願いします", "よろしくおねがいします", "よろしくおねがいいたします",
+        "よろしく", "よろしくおねがいします", "よろしくおねがいいたします",
         "だいじょうぶ", "だいじょうぶです", "だいじょうぶかな",
         "きょうは", "きょうの", "きのう", "きのうは", "きのうの", "あした", "あしたは", "あしたの", "あさって",
         "わたし", "わたしは", "わたしの", "わたしたち",
@@ -446,3 +446,16 @@ def compute_en_word_cap(rank: int, scale: float = 1.0) -> tuple[int, int, float]
         cap, tier, p_keep = 50, 6, 1.00
     scaled = max(1, int(round(cap * scale)))
     return scaled, tier, p_keep
+
+
+def compute_ro_kana_cap(kana_len: int, scale: float = 1.0) -> tuple[int, int, float]:
+    """Return `(max_cap, soft_knee, tail_p_keep)` for Zipf-balanced `(left_ctx_kana, kana)` sampling in `ro_v3`."""
+    if kana_len <= 6:
+        max_cap, soft_knee, tail_p = 500, 80, 0.35
+    elif kana_len <= 15:
+        max_cap, soft_knee, tail_p = 250, 40, 0.40
+    else:
+        max_cap, soft_knee, tail_p = 60, 20, 0.50
+    eff_max = max(2 if kana_len <= 15 else 1, int(round(max_cap * scale)))
+    eff_knee = max(1, int(round(soft_knee * scale)))
+    return eff_max, eff_knee, tail_p

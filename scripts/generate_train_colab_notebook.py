@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Generate verified Colab GPU training & evaluation notebooks for Sumire QWERTY:
-  1. `notebooks/train_sumire_qwerty_en_colab.ipynb`   (English-only, ~2.28 MB INT8 KTV4)
-  2. `notebooks/train_sumire_qwerty_ro_colab.ipynb`   (Romaji-only, ~2.30 MB INT8 KTV4)
-  3. `notebooks/train_sumire_qwerty_model_colab.ipynb` (Switchable TASK="en"|"ro"|"unified")
+  1. `notebooks/train_sumire_qwerty_en_colab.ipynb`    (English-only, ~2.28 MB INT8 KTV4)
+  2. `notebooks/train_sumire_qwerty_ro_colab.ipynb`    (Romaji-only, ~2.30 MB INT8 KTV4)
+  3. `notebooks/train_sumire_qwerty_ro_v5_colab.ipynb` (Romaji v5, ~5.0 MB INT8 KTV5 with left_ctx + 2D spatial)
+  4. `notebooks/train_sumire_qwerty_model_colab.ipynb` (Switchable TASK="en"|"ro"|"unified")
 
 Enforces all Sumire Colab notebook quality standards:
   - Fail-fast CUDA GPU + VRAM check (no silent CPU crawl!)
@@ -93,6 +94,30 @@ SPECS: tuple[NotebookSpec, ...] = (
         epochs=12,
         batch_size=512,
         lr="1e-3",
+        save_every_steps=10000,
+        drive_subdir="ro",
+        include_ja_bench_cfg=True,
+    ),
+    NotebookSpec(
+        filename="train_sumire_qwerty_ro_v5_colab.ipynb",
+        title="# Sumire QWERTY Romaji v5 Spatial+Context Model Trainer (`KTV5` INT8, approx. 5.0 MB)",
+        summary_lines=(
+            "- **Architecture**: Romaji v5 6-layer Pre-LN Transformer Encoder (`ro_v5_5mb`: `d=256, H=8, d_ff=1024, max_len=108, spatial_feat_dim=4, max_left_ctx_chars=24, bos_id=2`, approx. 5.0 MB **`KTV5` INT8** — 100% compatible with Sumire's `kana_typo_neon.cpp` KTV5 SDOT NEON kernel).",
+            "- **Key Upgrades over `ro_v4_2mb`**: Direct 2D touchscreen spatial features (`has_spatial, 1-committed_prob, alt1_prob, alt2_prob` + `alt_emb`) + left-context Romaji (`<=24` chars) + conversational 12M `ro_v3_12m` corpus + dual Val monitoring (both hardware-keyboard no-spatial AND touchscreen spatial).",
+            "- **Input Format**: `[<BOS_RO>, *left_ctx_ro(<=24), <SEP>, *active_ro(<=80)]` with decoder-level ban on apostrophe tags.",
+            "- **Data**: Loads verified `ro_train/` (`left_ctx_kana` schema) + `eval/` shards (`MANIFEST.json` SHA-256 checked) from `KazumaNaka/sumire-qwerty-typo-corpus-v1` (`ro_v3_12m`).",
+            "- **Zero-Leak Evaluation**: Checkpoint selection & joint decoder calibration run **strictly on internal `val_ro` ONLY** (combining no-spatial + spatial Val). Evaluates zero-shot on **JWTDv2 test**, **clean-v2 test_sealed RO phone**, **Clean/Prefix/3-style Safety**, **Gold RO 300**, and optional **AJIMEE v1 / AJIMEE v2 / Anthy**.",
+            "- **Cross-Session Resume**: Saves `last_checkpoint.pt` (every `SAVE_EVERY_STEPS` + end of epoch) / `best_model.pt` / `model_qwerty_ro_v5_int8.bin` atomically to Google Drive (`MyDrive/sumire-qwerty-typo-runs/ro/<RUN_ID>`) and publishes verified artifacts to HF Private Model Repo.",
+            "- **Recommended Runtime**: Colab **L4 GPU** (approx. 3.0-4.0 h for 10 epochs on 12M rows) or **A100 GPU** (approx. 1.2-1.8 h). Wrapped in `try / finally: google.colab.runtime.unassign()`.",
+        ),
+        task="ro",
+        preset="ro_v5_5mb",
+        hf_model_repo="KazumaNaka/sumire-qwerty-ro-typo-v1",
+        corpus_prefix="ro_v3_12m",
+        run_id="ro_v5_12m",
+        epochs=10,
+        batch_size=512,
+        lr="8e-4",
         save_every_steps=10000,
         drive_subdir="ro",
         include_ja_bench_cfg=True,
@@ -408,6 +433,9 @@ try:
         "decoder_params_ro",
         "ktv4_export",
         "ktv4_int8_parity",
+        "ktv5_int8_spatial_parity",
+        "gold_ro_300_spatial",
+        "safety_clean_ro_spatial",
     ):
         print(f"  {key}: {rep.get(key)}", flush=True)
     for k60 in ("ktv4_int8_gold_en_60", "ktv4_int8_gold_ro_60"):

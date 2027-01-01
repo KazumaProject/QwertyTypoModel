@@ -34,9 +34,11 @@ from .vocab import (
     KEEP_TAG,
     MAX_EN_LEFT_CTX_CHARS,
     MAX_RO_INPUT_LEN,
+    MAX_RO_LEFT_CTX_CHARS,
     MAX_SEQ_LEN,
     MAX_SEQ_LEN_EN,
     MAX_SEQ_LEN_RO,
+    MAX_SEQ_LEN_RO_V5,
     PAD_TOKEN,
     RO_DISALLOWED_TAG_IDS,
     SEP_TOKEN,
@@ -48,10 +50,13 @@ from .vocab import (
     apply_qwerty_tags,
     encode_en_input,
     encode_ro_input,
+    encode_ro_v5_input,
 )
 
 KTV4_MAGIC = b"KTV4"
 KTV4_FORMAT_VERSION = 1
+KTV5_MAGIC = b"KTV5"
+KTV5_FORMAT_VERSION = 1
 
 # All preset dimensions satisfy ARM NEON SDOT / 4-lane alignment:
 # d_model % 16 == 0, d_ff % 16 == 0, (d_model // n_heads) % 4 == 0
@@ -88,6 +93,17 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "d_ff": 768,
         "max_len": MAX_SEQ_LEN_RO,
     },
+    "ro_v5_5mb": {
+        "task": "ro",
+        "format": "ktv5",
+        "d_model": 256,
+        "n_heads": 8,
+        "num_layers": 6,
+        "d_ff": 1024,
+        "max_len": MAX_SEQ_LEN_RO_V5,
+        "spatial_feat_dim": 4,
+        "max_left_ctx_chars": MAX_RO_LEFT_CTX_CHARS,
+    },
     "unified_v4_5mb": {
         "task": "unified",
         "d_model": 256,
@@ -117,6 +133,12 @@ def ktv4_bin_filename_for_task(task: str) -> str:
     if task == "unified":
         return "model_qwerty_v4_int8.bin"
     raise ValueError(f"Unknown task {task!r}; expected one of {VALID_TASKS}")
+
+
+def bin_filename_for_model(task: str, spatial_feat_dim: int = 0) -> str:
+    if task == "ro" and spatial_feat_dim > 0:
+        return "model_qwerty_ro_v5_int8.bin"
+    return ktv4_bin_filename_for_task(task)
 
 
 class PreLNEncoderBlock(nn.Module):
@@ -180,6 +202,8 @@ class QwertyTypoV4Model(nn.Module):
         dropout: float = 0.1,
         pad_id: int = CHAR_TO_ID[PAD_TOKEN],
         task: str = "unified",
+        spatial_feat_dim: int = 0,
+        max_left_ctx_chars: int = 0,
     ):
         super().__init__()
         if task not in VALID_TASKS:
@@ -194,9 +218,17 @@ class QwertyTypoV4Model(nn.Module):
         self.max_len = max_len
         self.pad_id = pad_id
         self.bos_id = CHAR_TO_ID[BOS_EN_TOKEN] if task == "en" else CHAR_TO_ID[BOS_RO_TOKEN]
+        self.spatial_feat_dim = int(spatial_feat_dim)
+        self.max_left_ctx_chars = int(max_left_ctx_chars)
 
         self.char_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
         self.pos_emb = nn.Embedding(max_len, d_model)
+        if self.spatial_feat_dim > 0:
+            self.alt_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
+            self.spatial_proj = nn.Parameter(torch.empty(self.spatial_feat_dim, d_model))
+        else:
+            self.alt_emb = None
+            self.spatial_proj = None
         self.emb_drop = nn.Dropout(dropout)
 
         self.layers = nn.ModuleList(
@@ -212,6 +244,12 @@ class QwertyTypoV4Model(nn.Module):
         if self.pad_id is not None:
             with torch.no_grad():
                 self.char_emb.weight[self.pad_id].zero_()
+        if self.alt_emb is not None and self.spatial_proj is not None:
+            nn.init.normal_(self.alt_emb.weight, mean=0.0, std=0.02)
+            if self.pad_id is not None:
+                with torch.no_grad():
+                    self.alt_emb.weight[self.pad_id].zero_()
+            nn.init.normal_(self.spatial_proj, mean=0.0, std=0.02)
         with torch.no_grad():
             pos = torch.arange(self.max_len, dtype=torch.float32).unsqueeze(1)
             div = torch.exp(
@@ -228,12 +266,26 @@ class QwertyTypoV4Model(nn.Module):
                 if mod.bias is not None:
                     nn.init.zeros_(mod.bias)
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        alt1_ids: Optional[torch.Tensor] = None,
+        alt2_ids: Optional[torch.Tensor] = None,
+        spatial_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         _, seq_len = input_ids.shape
         if seq_len > self.max_len:
             raise ValueError(f"Sequence length {seq_len} exceeds model max_len {self.max_len}")
         pos = torch.arange(seq_len, device=input_ids.device, dtype=torch.long).unsqueeze(0)
         x = self.char_emb(input_ids) + self.pos_emb(pos)
+        if self.spatial_feat_dim > 0 and self.spatial_proj is not None and self.alt_emb is not None and spatial_feats is not None:
+            sf = spatial_feats.to(dtype=x.dtype)
+            if alt1_ids is not None:
+                x = x + sf[..., 2:3] * self.alt_emb(alt1_ids)
+            if alt2_ids is not None:
+                x = x + sf[..., 3:4] * self.alt_emb(alt2_ids)
+            x = x + torch.matmul(sf, self.spatial_proj.to(dtype=x.dtype))
         x = self.emb_drop(x)
 
         # FP32 additive attention bias [B, 1, 1, T]: 0.0 for valid tokens, -1e4 for padding
@@ -246,8 +298,10 @@ class QwertyTypoV4Model(nn.Module):
         return self.classifier(x)
 
     def export_config(self) -> dict[str, Any]:
+        is_ktv5 = self.spatial_feat_dim > 0
         return {
-            "model_type": f"sumire_qwerty_{self.task}_v4",
+            "model_type": f"sumire_qwerty_{self.task}_{'v5' if is_ktv5 else 'v4'}",
+            "format": "ktv5" if is_ktv5 else "ktv4",
             "task": self.task,
             "vocab_size": self.vocab_size,
             "num_tags": self.num_tags,
@@ -262,6 +316,8 @@ class QwertyTypoV4Model(nn.Module):
             "bos_en_id": CHAR_TO_ID[BOS_EN_TOKEN],
             "sep_id": CHAR_TO_ID[SEP_TOKEN],
             "keep_id": TAG_TO_ID[KEEP_TAG],
+            "spatial_feat_dim": self.spatial_feat_dim,
+            "max_left_ctx_chars": self.max_left_ctx_chars,
             "num_params": sum(p.numel() for p in self.parameters()),
         }
 
@@ -299,6 +355,9 @@ def export_pt_to_ktv4_bin(
     task = str(cfg.get("task", "unified"))
     default_bos = CHAR_TO_ID[BOS_EN_TOKEN] if task == "en" else CHAR_TO_ID[BOS_RO_TOKEN]
     bos_id = int(cfg.get("bos_id", default_bos))
+    spatial_feat_dim = int(cfg.get("spatial_feat_dim", 0))
+    max_left_ctx_chars = int(cfg.get("max_left_ctx_chars", 0))
+    is_ktv5 = spatial_feat_dim > 0
 
     def arr(key: str) -> np.ndarray:
         return sd[key].detach().cpu().float().numpy()
@@ -316,8 +375,8 @@ def export_pt_to_ktv4_bin(
     with out_bin_path.open("wb") as f:
         header = struct.pack(
             "<4s15I",
-            KTV4_MAGIC,
-            KTV4_FORMAT_VERSION,
+            KTV5_MAGIC if is_ktv5 else KTV4_MAGIC,
+            KTV5_FORMAT_VERSION if is_ktv5 else KTV4_FORMAT_VERSION,
             vocab_size,
             num_tags,
             d_model,
@@ -327,8 +386,8 @@ def export_pt_to_ktv4_bin(
             max_len,
             pad_id,
             bos_id,
-            0,
-            0,
+            spatial_feat_dim if is_ktv5 else 0,
+            max_left_ctx_chars if is_ktv5 else 0,
             0,
             0,
             0,
@@ -338,6 +397,9 @@ def export_pt_to_ktv4_bin(
 
         f.write(arr("char_emb.weight").astype(np.float32).tobytes(order="C"))
         f.write(arr("pos_emb.weight").astype(np.float32).tobytes(order="C"))
+        if is_ktv5:
+            f.write(arr("alt_emb.weight").astype(np.float32).tobytes(order="C"))
+            f.write(arr("spatial_proj").astype(np.float32).tobytes(order="C"))
 
         for i in range(num_layers):
             p = f"layers.{i}"
@@ -361,13 +423,19 @@ def export_pt_to_ktv4_bin(
     size_mb = len(raw_bytes) / (1024 * 1024)
     return {
         "task": task,
+        "format": "ktv5" if is_ktv5 else "ktv4",
         "bos_id": bos_id,
         "max_len": max_len,
+        "spatial_feat_dim": spatial_feat_dim,
+        "max_left_ctx_chars": max_left_ctx_chars,
         "ktv4_bin_path": str(out_bin_path),
         "ktv4_bin_bytes": len(raw_bytes),
         "ktv4_bin_mb": round(size_mb, 3),
         "sha256": sha256,
     }
+
+
+export_pt_to_bin = export_pt_to_ktv4_bin
 
 
 class KTV4Int8NumpyRunner:
@@ -382,8 +450,17 @@ class KTV4Int8NumpyRunner:
         if len(data) < 64:
             raise ValueError(f"KTV4 binary too small: {len(data)} bytes")
         header = struct.unpack_from("<4s15I", data, 0)
-        if header[0] != KTV4_MAGIC or header[1] != KTV4_FORMAT_VERSION:
-            raise ValueError(f"Invalid KTV4 header: magic={header[0]!r} ver={header[1]}")
+        magic, ver = header[0], header[1]
+        if (magic, ver) == (KTV4_MAGIC, KTV4_FORMAT_VERSION):
+            self.format = "ktv4"
+            self.spatial_feat_dim = 0
+            self.max_left_ctx_chars = 0
+        elif (magic, ver) == (KTV5_MAGIC, KTV5_FORMAT_VERSION):
+            self.format = "ktv5"
+            self.spatial_feat_dim = header[11]
+            self.max_left_ctx_chars = header[12]
+        else:
+            raise ValueError(f"Invalid KTV4/KTV5 header: magic={magic!r} ver={ver}")
 
         self.vocab_size = header[2]
         self.num_tags = header[3]
@@ -431,6 +508,12 @@ class KTV4Int8NumpyRunner:
 
         self.char_emb = read_f32((self.vocab_size, self.d_model))
         self.pos_emb = read_f32((self.max_len, self.d_model))
+        if self.spatial_feat_dim > 0:
+            self.alt_emb = read_f32((self.vocab_size, self.d_model))
+            self.spatial_proj = read_f32((self.spatial_feat_dim, self.d_model))
+        else:
+            self.alt_emb = None
+            self.spatial_proj = None
         self.layers: list[dict[str, Any]] = []
         for _ in range(self.num_layers):
             self.layers.append(
@@ -482,7 +565,13 @@ class KTV4Int8NumpyRunner:
         vec_erf = np.vectorize(math.erf, otypes=[np.float32])
         return np.float32(0.5) * x * (np.float32(1.0) + vec_erf(x * inv_sqrt2))
 
-    def infer(self, input_ids: Sequence[int]) -> np.ndarray:
+    def infer(
+        self,
+        input_ids: Sequence[int],
+        alt1_ids: Optional[Sequence[int]] = None,
+        alt2_ids: Optional[Sequence[int]] = None,
+        spatial_feats: Optional[np.ndarray | Sequence[Sequence[float]]] = None,
+    ) -> np.ndarray:
         seq_len = len(input_ids)
         if seq_len == 0 or seq_len > self.max_len:
             raise ValueError(f"Invalid seq_len={seq_len} (max={self.max_len})")
@@ -491,6 +580,16 @@ class KTV4Int8NumpyRunner:
             dtype=np.int64,
         )
         x = (self.char_emb[ids] + self.pos_emb[:seq_len]).astype(np.float32)
+        if self.spatial_feat_dim > 0 and self.alt_emb is not None and self.spatial_proj is not None and spatial_feats is not None:
+            sf = np.asarray(spatial_feats, dtype=np.float32)
+            if sf.shape == (seq_len, self.spatial_feat_dim):
+                if alt1_ids is not None:
+                    a1 = np.array([c if 0 <= c < self.vocab_size else 0 for c in alt1_ids], dtype=np.int64)
+                    x = x + sf[:, 2:3] * self.alt_emb[a1]
+                if alt2_ids is not None:
+                    a2 = np.array([c if 0 <= c < self.vocab_size else 0 for c in alt2_ids], dtype=np.int64)
+                    x = x + sf[:, 3:4] * self.alt_emb[a2]
+                x = x + (sf @ self.spatial_proj)
 
         nh = self.n_heads
         hd = self.d_model // nh
@@ -528,14 +627,23 @@ def safe_encode_input(
     left_ctx: str,
     src: str,
     max_len: int = MAX_SEQ_LEN,
+    *,
+    use_ro_v5: bool = False,
 ) -> tuple[list[int], int, str]:
-    """Encode EN or RO input safely within `max_len`, returning `(ids, edit_offset, clipped_src)`."""
+    """Encode EN, RO (KTV4), or RO v5 (KTV5 with left context) safely within `max_len`."""
     if mode == "en":
         ctx_budget = min(MAX_EN_LEFT_CTX_CHARS, max(0, max_len - 3))
         ctx = left_ctx[-ctx_budget:] if ctx_budget > 0 and len(left_ctx) > ctx_budget else ("" if ctx_budget == 0 else left_ctx)
         max_src = max(1, max_len - len(ctx) - 2)
         clipped = src[:max_src]
         ids, edit_offset = encode_en_input(ctx, clipped)
+        return ids, edit_offset, clipped
+    if mode == "ro_v5" or (mode == "ro" and use_ro_v5):
+        ctx_budget = min(MAX_RO_LEFT_CTX_CHARS, max(0, max_len - 4))
+        ctx = left_ctx[-ctx_budget:] if ctx_budget > 0 and len(left_ctx) > ctx_budget else ("" if ctx_budget == 0 else left_ctx)
+        max_src = min(MAX_RO_INPUT_LEN, max(1, max_len - len(ctx) - 2))
+        clipped = src[:max_src]
+        ids, edit_offset = encode_ro_v5_input(ctx, clipped)
         return ids, edit_offset, clipped
     max_src = min(MAX_RO_INPUT_LEN, max(1, max_len - 1))
     clipped = src[:max_src]
@@ -747,6 +855,40 @@ def decode_qwerty_topk_from_logits(
     return cands
 
 
+def _build_spatial_batch_tensors(
+    encoded: list[tuple[list[int], int, str]],
+    spatial_list: Optional[Sequence[Optional[tuple[Sequence[int], Sequence[int], Sequence[Sequence[float]]]]]],
+    batch_idxs: Sequence[int],
+    max_t: int,
+    feat_dim: int,
+    device: torch.device,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    if feat_dim <= 0 or spatial_list is None:
+        return None, None, None
+    bsz = len(batch_idxs)
+    alt1_t = torch.zeros((bsz, max_t), dtype=torch.long)
+    alt2_t = torch.zeros((bsz, max_t), dtype=torch.long)
+    sf_t = torch.zeros((bsz, max_t, feat_dim), dtype=torch.float32)
+    any_sp = False
+    for row_i, orig_idx in enumerate(batch_idxs):
+        sp_entry = spatial_list[orig_idx]
+        if sp_entry is None:
+            continue
+        a1, a2, feats = sp_entry
+        _, edit_off, clipped_src = encoded[row_i]
+        act_start = edit_off + 1
+        use_len = min(len(clipped_src), len(a1), len(a2), len(feats))
+        if use_len <= 0:
+            continue
+        any_sp = True
+        alt1_t[row_i, act_start : act_start + use_len] = torch.tensor(a1[:use_len], dtype=torch.long)
+        alt2_t[row_i, act_start : act_start + use_len] = torch.tensor(a2[:use_len], dtype=torch.long)
+        sf_t[row_i, act_start : act_start + use_len] = torch.tensor(feats[:use_len], dtype=torch.float32)
+    if not any_sp:
+        return None, None, None
+    return alt1_t.to(device), alt2_t.to(device), sf_t.to(device)
+
+
 @torch.no_grad()
 def predict_qwerty_batch(
     model: QwertyTypoV4Model,
@@ -762,21 +904,27 @@ def predict_qwerty_batch(
     max_passes: int = 2,
     batch_size: int = 256,
     use_bf16: bool = False,
+    spatial_inputs: Optional[Sequence[Optional[tuple[Sequence[int], Sequence[int], Sequence[Sequence[float]]]]]] = None,
 ) -> list[str]:
     """Run 1-pass or 2-pass batched neural typo correction over `(left_ctx, src)` pairs."""
     model.eval()
     pad_id = CHAR_TO_ID[PAD_TOKEN]
+    feat_dim = int(getattr(model, "spatial_feat_dim", 0))
+    use_ro_v5 = mode == "ro" and feat_dim > 0
     current = [src for _, src in items]
     ctxs = [ctx for ctx, _ in items]
     active_indices = list(range(len(items)))
 
-    for _pass in range(max_passes):
+    for pass_i in range(max_passes):
         if not active_indices:
             break
         next_active: list[int] = []
         for start in range(0, len(active_indices), batch_size):
             batch_idxs = active_indices[start : start + batch_size]
-            encoded = [safe_encode_input(mode, ctxs[i], current[i], max_len=model.max_len) for i in batch_idxs]
+            encoded = [
+                safe_encode_input(mode, ctxs[i], current[i], max_len=model.max_len, use_ro_v5=use_ro_v5)
+                for i in batch_idxs
+            ]
             max_t = max(len(ids) for ids, _, _ in encoded)
             inp = torch.full((len(batch_idxs), max_t), pad_id, dtype=torch.long)
             mask = torch.zeros((len(batch_idxs), max_t), dtype=torch.long)
@@ -786,12 +934,15 @@ def predict_qwerty_batch(
             # Do NOT use non_blocking=True on unpinned CPU tensors (causes Metal DMA UAF on Apple MPS!)
             inp = inp.to(device)
             mask = mask.to(device)
+            # Only pass original spatial features on pass 0 (or if sequence length unchanged)
+            eff_sp_list = spatial_inputs if (pass_i == 0) else None
+            alt1_t, alt2_t, sf_t = _build_spatial_batch_tensors(encoded, eff_sp_list, batch_idxs, max_t, feat_dim, device)
 
             if use_bf16 and device.type in ("cuda", "mps"):
                 with torch.amp.autocast(device.type, dtype=torch.bfloat16):
-                    logits = model(inp, mask)
+                    logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
             else:
-                logits = model(inp, mask)
+                logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
             logits_np = logits.float().cpu().numpy()
 
             for row_i, orig_idx in enumerate(batch_idxs):
@@ -832,15 +983,23 @@ def predict_qwerty_topk_batch(
     max_k: int = 3,
     batch_size: int = 256,
     use_bf16: bool = False,
+    spatial_inputs: Optional[Sequence[Optional[tuple[Sequence[int], Sequence[int], Sequence[Sequence[float]]]]]] = None,
 ) -> list[list[str]]:
     """Run Top-K candidate decoding (with 2nd pass on primary if changed) for Layer 2 rescue metrics."""
     model.eval()
     pad_id = CHAR_TO_ID[PAD_TOKEN]
+    feat_dim = int(getattr(model, "spatial_feat_dim", 0))
+    use_ro_v5 = mode == "ro" and feat_dim > 0
     out: list[list[str]] = [[] for _ in range(len(items))]
 
     for start in range(0, len(items), batch_size):
-        chunk = items[start : start + batch_size]
-        encoded = [safe_encode_input(mode, ctx, src, max_len=model.max_len) for ctx, src in chunk]
+        end = min(len(items), start + batch_size)
+        batch_idxs = list(range(start, end))
+        chunk = items[start:end]
+        encoded = [
+            safe_encode_input(mode, ctx, src, max_len=model.max_len, use_ro_v5=use_ro_v5)
+            for ctx, src in chunk
+        ]
         max_t = max(len(ids) for ids, _, _ in encoded)
         inp = torch.full((len(chunk), max_t), pad_id, dtype=torch.long)
         mask = torch.zeros((len(chunk), max_t), dtype=torch.long)
@@ -850,12 +1009,13 @@ def predict_qwerty_topk_batch(
         # Do NOT use non_blocking=True on unpinned CPU tensors (causes Metal DMA UAF on Apple MPS!)
         inp = inp.to(device)
         mask = mask.to(device)
+        alt1_t, alt2_t, sf_t = _build_spatial_batch_tensors(encoded, spatial_inputs, batch_idxs, max_t, feat_dim, device)
 
         if use_bf16 and device.type in ("cuda", "mps"):
             with torch.amp.autocast(device.type, dtype=torch.bfloat16):
-                logits = model(inp, mask)
+                logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
         else:
-            logits = model(inp, mask)
+            logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
         logits_np = logits.float().cpu().numpy()
 
         for row_i, (_ctx, orig_src) in enumerate(chunk):
@@ -889,6 +1049,7 @@ def predict_qwerty_topk_batch(
         max_passes=2,
         batch_size=batch_size,
         use_bf16=use_bf16,
+        spatial_inputs=spatial_inputs,
     )
     for i, p2 in enumerate(two_pass):
         if p2 not in out[i]:
@@ -909,11 +1070,15 @@ def verify_ktv4_int8_parity(
     del_tau: Optional[float] = None,
     two_axis_max_keep: float = 0.04,
     two_axis_min_top1: float = 0.38,
+    spatial_inputs: Optional[Sequence[Optional[tuple[Sequence[int], Sequence[int], Sequence[Sequence[float]]]]]] = None,
 ) -> dict[str, Any]:
-    """Compare FP32 PyTorch logits vs exported `KTV4` INT8 NumPy reference runner."""
+    """Compare FP32 PyTorch logits vs exported `KTV4`/`KTV5` INT8 NumPy reference runner."""
     runner = KTV4Int8NumpyRunner(ktv4_bin_path)
-    assert runner.max_len == model.max_len, f"KTV4 header max_len mismatch: {runner.max_len} != {model.max_len}"
-    assert runner.bos_id == model.bos_id, f"KTV4 header bos_id mismatch: {runner.bos_id} != {model.bos_id}"
+    feat_dim = int(getattr(model, "spatial_feat_dim", 0))
+    use_ro_v5 = feat_dim > 0
+    assert runner.max_len == model.max_len, f"Header max_len mismatch: {runner.max_len} != {model.max_len}"
+    assert runner.bos_id == model.bos_id, f"Header bos_id mismatch: {runner.bos_id} != {model.bos_id}"
+    assert runner.spatial_feat_dim == feat_dim, f"Header spatial_feat_dim mismatch: {runner.spatial_feat_dim} != {feat_dim}"
     model_cpu = model.to("cpu").eval()
 
     total_pos = 0
@@ -922,12 +1087,36 @@ def verify_ktv4_int8_parity(
     exact_str_agree = 0
 
     with torch.no_grad():
-        for mode, left_ctx, src in sample_inputs:
-            ids, edit_off, clipped = safe_encode_input(mode, left_ctx, src, max_len=model.max_len)
+        for idx, (mode, left_ctx, src) in enumerate(sample_inputs):
+            ids, edit_off, clipped = safe_encode_input(
+                mode, left_ctx, src, max_len=model.max_len, use_ro_v5=(mode == "ro" and use_ro_v5)
+            )
+            seq_len = len(ids)
             inp = torch.tensor([ids], dtype=torch.long)
             mask = torch.ones_like(inp)
-            pt_logits = model_cpu(inp, mask)[0].float().numpy()
-            int8_logits = runner.infer(ids)
+            sp_entry = spatial_inputs[idx] if (spatial_inputs is not None and idx < len(spatial_inputs)) else None
+            if use_ro_v5 and sp_entry is not None:
+                a1_raw, a2_raw, f_raw = sp_entry
+                act_start = edit_off + 1
+                use_len = min(len(clipped), len(a1_raw), len(a2_raw), len(f_raw))
+                a1_full = [0] * seq_len
+                a2_full = [0] * seq_len
+                sf_full = np.zeros((seq_len, feat_dim), dtype=np.float32)
+                for k in range(use_len):
+                    a1_full[act_start + k] = int(a1_raw[k])
+                    a2_full[act_start + k] = int(a2_raw[k])
+                    sf_full[act_start + k] = f_raw[k]
+                pt_logits = model_cpu(
+                    inp,
+                    mask,
+                    alt1_ids=torch.tensor([a1_full], dtype=torch.long),
+                    alt2_ids=torch.tensor([a2_full], dtype=torch.long),
+                    spatial_feats=torch.from_numpy(sf_full).unsqueeze(0),
+                )[0].float().numpy()
+                int8_logits = runner.infer(ids, alt1_ids=a1_full, alt2_ids=a2_full, spatial_feats=sf_full)
+            else:
+                pt_logits = model_cpu(inp, mask)[0].float().numpy()
+                int8_logits = runner.infer(ids)
 
             pt_edit = pt_logits[edit_off : edit_off + len(clipped) + 1]
             q_edit = int8_logits[edit_off : edit_off + len(clipped) + 1]
@@ -960,8 +1149,10 @@ def verify_ktv4_int8_parity(
                 exact_str_agree += 1
 
     return {
+        "format": runner.format,
         "max_len": runner.max_len,
         "bos_id": runner.bos_id,
+        "spatial_feat_dim": runner.spatial_feat_dim,
         "samples_checked": len(sample_inputs),
         "positions_checked": total_pos,
         "int8_top1_tag_parity": round(top1_agree / max(1, total_pos), 4),

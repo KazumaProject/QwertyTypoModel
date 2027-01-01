@@ -55,7 +55,7 @@ from .vocab import (
 @dataclass
 class CorpusSplitData:
     en_rows: list[tuple[str, str, bool]]  # (left_ctx, word, is_guard)
-    ro_rows: list[tuple[str, bool]]       # (kana, is_guard)
+    ro_rows: list[Any]       # (left_ctx_kana, kana, is_guard) or legacy (kana, is_guard)
     val_en_rows: list[dict[str, Any]]
     val_ro_rows: list[dict[str, Any]]
     gold_en: list[dict[str, Any]]
@@ -219,20 +219,23 @@ def load_corpus_split(
             if max_en_rows > 0 and len(en_rows) >= max_en_rows:
                 break
 
-    ro_rows: list[tuple[str, bool]] = []
+    ro_rows: list[tuple[str, str, bool]] = []
     ro_kana_counts: Counter[str] = Counter()
     if need_ro:
         for sp in ro_shard_paths:
-            tbl = pq.read_table(sp, columns=["kana", "is_guard"])
+            schema_names = set(pq.read_schema(sp).names)
+            cols_to_read = ["kana", "is_guard"] + (["left_ctx_kana"] if "left_ctx_kana" in schema_names else [])
+            tbl = pq.read_table(sp, columns=cols_to_read)
             kanas = tbl["kana"].to_pylist()
             guards = tbl["is_guard"].to_pylist()
-            for k, g in zip(kanas, guards):
-                ro_rows.append((k, bool(g)))
+            left_ctxs = tbl["left_ctx_kana"].to_pylist() if "left_ctx_kana" in schema_names else [""] * len(kanas)
+            for lck, k, g in zip(left_ctxs, kanas, guards):
+                ro_rows.append((str(lck or ""), k, bool(g)))
                 if len(k) <= 6:
                     ro_kana_counts[k] += 1
                 if max_ro_rows > 0 and len(ro_rows) >= max_ro_rows:
                     break
-            del tbl, kanas, guards
+            del tbl, kanas, guards, left_ctxs
             if max_ro_rows > 0 and len(ro_rows) >= max_ro_rows:
                 break
 
@@ -309,6 +312,7 @@ def load_corpus_split(
         except Exception as exc:
             raise RuntimeError(f"Failed to load external eval sets for leak_policy=external: {exc}") from exc
 
+    ro_val_ctx = bool(manifest.get("ro_context_dedup", manifest.get("mode") in ("ro_v3", "ro_v3_smoke")))
     train_leak_guard = build_eval_leak_guard(
         gold_en=gold_en,
         gold_ro=gold_ro,
@@ -317,6 +321,7 @@ def load_corpus_split(
         external_en_texts=ext_en_texts,
         external_ro_kana=ext_ro_kana,
         exclude_gold=exclude_gold,
+        ro_val_context_pairs=ro_val_ctx,
     )
 
     return CorpusSplitData(
@@ -400,8 +405,14 @@ def load_real_en_keystroke_train_samples(
     return samples
 
 
+def _unpack_ro_row(row: Any) -> tuple[str, str, bool]:
+    if len(row) == 3:
+        return str(row[0] or ""), str(row[1]), bool(row[2])
+    return "", str(row[0]), bool(row[1])
+
+
 class DynamicQwertyTrainDataset(Dataset):
-    """Online Round-12 dynamic-noise training dataset for EN-only, RO-only, or unified QWERTY models."""
+    """Online Round-12 dynamic-noise training dataset for EN-only, RO-only, RO v5 spatial, or unified QWERTY models."""
 
     def __init__(
         self,
@@ -413,6 +424,8 @@ class DynamicQwertyTrainDataset(Dataset):
         ro_long_concat_prob: float = 0.10,
         en_contraction_repeat: int = 3,
         context_dropout_prob: float = 0.35,
+        enable_ro_v5_spatial: bool = False,
+        spatial_dropout_prob: float = 0.25,
         real_en_samples: Optional[list[NoisySample]] = None,
         real_en_repeat: int = 12,
         seed: int = 42,
@@ -422,7 +435,7 @@ class DynamicQwertyTrainDataset(Dataset):
         self.task = task
         self.max_len = int(max_len)
         self.en_rows = data.en_rows if task in ("en", "unified") else []
-        self.ro_rows = data.ro_rows if task in ("ro", "unified") else []
+        self.ro_rows = [_unpack_ro_row(r) for r in data.ro_rows] if task in ("ro", "unified") else []
         self.ro_repeat = max(1, int(ro_repeat))
         self.ro_long_concat_prob = max(0.0, min(0.5, float(ro_long_concat_prob)))
         self.en_contraction_repeat = max(1, int(en_contraction_repeat))
@@ -433,6 +446,8 @@ class DynamicQwertyTrainDataset(Dataset):
         self.ja_valid_words = data.ja_valid_words
         self.leak_guard = data.train_leak_guard
         self.context_dropout_prob = context_dropout_prob
+        self.enable_ro_v5_spatial = bool(enable_ro_v5_spatial)
+        self.spatial_dropout_prob = float(spatial_dropout_prob)
         self.seed = seed
         self.epoch = 0
 
@@ -451,7 +466,7 @@ class DynamicQwertyTrainDataset(Dataset):
 
         self._n_ro_raw = len(self.ro_rows)
         self._n_ro_eff = self._n_ro_raw * self.ro_repeat
-        self._ro_non_guard_indices: list[int] = [i for i, (_, g) in enumerate(self.ro_rows) if not g]
+        self._ro_non_guard_indices: list[int] = [i for i, (_, _, g) in enumerate(self.ro_rows) if not g]
         if not self._ro_non_guard_indices and self._n_ro_raw > 0:
             self._ro_non_guard_indices = list(range(self._n_ro_raw))
         self._ro_long_stride = (
@@ -487,18 +502,19 @@ class DynamicQwertyTrainDataset(Dataset):
                 if self._ro_long_stride > 0 and (local_idx % self._ro_long_stride) == 0:
                     lens.append(min(self.max_len, 74))
                 else:
-                    k, _ = self.ro_rows[local_idx % self._n_ro_raw]
-                    lens.append(min(self.max_len, int(len(k) * 1.9) + 1))
+                    lck, k, _ = self.ro_rows[local_idx % self._n_ro_raw]
+                    ctx_extra = (min(24, int(len(lck) * 1.9)) + 1) if (self.enable_ro_v5_spatial and lck) else 0
+                    lens.append(min(self.max_len, ctx_extra + int(len(k) * 1.9) + 1))
         return lens
 
     def _build_long_ro_kana(self, seed_kana: str, seed_is_guard: bool, rng: random.Random) -> str:
-        combined = seed_kana if not seed_is_guard else self.ro_rows[rng.choice(self._ro_non_guard_indices)][0]
+        combined = seed_kana if not seed_is_guard else self.ro_rows[rng.choice(self._ro_non_guard_indices)][1]
         n_pool = len(self._ro_non_guard_indices)
         for _ in range(6):
             if len(combined) >= 28:
                 break
             pick_i = self._ro_non_guard_indices[rng.randrange(n_pool)]
-            extra = self.ro_rows[pick_i][0]
+            extra = self.ro_rows[pick_i][1]
             cand = combined + extra
             if len(cand) > 44:
                 continue
@@ -565,7 +581,7 @@ class DynamicQwertyTrainDataset(Dataset):
 
         local_idx = idx - self._n_en - self._n_real_en
         ro_idx = local_idx % self._n_ro_raw
-        kana, is_guard = self.ro_rows[ro_idx]
+        left_ctx_kana, kana, is_guard = self.ro_rows[ro_idx]
         is_long_slot = self._ro_long_stride > 0 and (local_idx % self._ro_long_stride) == 0
         samples: list[Any] = []
         if is_long_slot:
@@ -578,6 +594,10 @@ class DynamicQwertyTrainDataset(Dataset):
                     ja_valid_words=self.ja_valid_words,
                     is_guard=False,
                     leak_guard=self.leak_guard,
+                    left_ctx_kana=left_ctx_kana if self.enable_ro_v5_spatial else "",
+                    enable_v5_spatial=self.enable_ro_v5_spatial,
+                    context_dropout_prob=self.context_dropout_prob,
+                    spatial_dropout_prob=self.spatial_dropout_prob,
                 )
         if not samples:
             samples = generate_ro_sample(
@@ -587,10 +607,14 @@ class DynamicQwertyTrainDataset(Dataset):
                 ja_valid_words=self.ja_valid_words,
                 is_guard=is_guard,
                 leak_guard=self.leak_guard,
+                left_ctx_kana=left_ctx_kana if self.enable_ro_v5_spatial else "",
+                enable_v5_spatial=self.enable_ro_v5_spatial,
+                context_dropout_prob=self.context_dropout_prob,
+                spatial_dropout_prob=self.spatial_dropout_prob,
             )
         if not samples:
             # Fallback to another non-leaked row in the same dataset (never emit a leaked/empty sample)
-            fallback_kana, fallback_guard = self.ro_rows[(ro_idx + 1) % self._n_ro_raw]
+            fb_lck, fallback_kana, fallback_guard = self.ro_rows[(ro_idx + 1) % self._n_ro_raw]
             samples = generate_ro_sample(
                 kana=fallback_kana,
                 rng=rng,
@@ -598,17 +622,38 @@ class DynamicQwertyTrainDataset(Dataset):
                 ja_valid_words=self.ja_valid_words,
                 is_guard=fallback_guard,
                 leak_guard=self.leak_guard,
+                left_ctx_kana=fb_lck if self.enable_ro_v5_spatial else "",
+                enable_v5_spatial=self.enable_ro_v5_spatial,
+                context_dropout_prob=self.context_dropout_prob,
+                spatial_dropout_prob=self.spatial_dropout_prob,
             )
         if not samples:
-            ids, _, _ = safe_encode_input("ro", "", "x", max_len=self.max_len)
+            ids, _, _ = safe_encode_input("ro", "", "x", max_len=self.max_len, use_ro_v5=self.enable_ro_v5_spatial)
+            if self.enable_ro_v5_spatial:
+                z = [0] * len(ids)
+                zf = [(0.0, 0.0, 0.0, 0.0)] * len(ids)
+                return ids, [-100] * len(ids), z, z, zf
             return ids, [-100] * len(ids)
         sp = samples[0] if len(samples) == 1 else samples[rng.randrange(len(samples))]
-        ids, edit_off, clipped = safe_encode_input("ro", "", sp.src, max_len=self.max_len)
+        ids, edit_off, clipped = safe_encode_input(
+            "ro", sp.left_ctx if self.enable_ro_v5_spatial else "", sp.src,
+            max_len=self.max_len, use_ro_v5=self.enable_ro_v5_spatial,
+        )
         if clipped == sp.src and len(sp.tags) == len(clipped) + 1:
             tag_ids = [TAG_TO_ID[t] for t in sp.tags]
         else:
             tag_ids = [TAG_TO_ID["$KEEP"]] * (len(clipped) + 1)
         labels = ([-100] * edit_off) + tag_ids
+        if self.enable_ro_v5_spatial:
+            lead = edit_off + 1
+            a1_src = sp.alt1_ids if sp.alt1_ids is not None else [0] * len(clipped)
+            a2_src = sp.alt2_ids if sp.alt2_ids is not None else [0] * len(clipped)
+            sf_src = sp.spatial_feats if sp.spatial_feats is not None else [(0.0, 0.0, 0.0, 0.0)] * len(clipped)
+            n_act = len(clipped)
+            alt1_full = ([0] * lead) + list(a1_src[:n_act])
+            alt2_full = ([0] * lead) + list(a2_src[:n_act])
+            sf_full = ([(0.0, 0.0, 0.0, 0.0)] * lead) + list(sf_src[:n_act])
+            return ids, labels, alt1_full, alt2_full, sf_full
         return ids, labels
 
 
@@ -651,15 +696,28 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         yield from batches
 
 
-def collate_qwerty_batch(
-    batch: list[tuple[list[int], list[int]]],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def collate_qwerty_batch(batch: list[tuple[Any, ...]]) -> tuple[torch.Tensor, ...]:
     pad_id = CHAR_TO_ID[PAD_TOKEN]
-    max_t = max(len(ids) for ids, _ in batch)
+    has_spatial = len(batch[0]) == 5
+    max_t = max(len(item[0]) for item in batch)
     bsz = len(batch)
     input_ids = torch.full((bsz, max_t), pad_id, dtype=torch.long)
     attention_mask = torch.zeros((bsz, max_t), dtype=torch.long)
     labels = torch.full((bsz, max_t), -100, dtype=torch.long)
+    if has_spatial:
+        feat_dim = len(batch[0][4][0]) if batch[0][4] else 4
+        alt1_ids = torch.zeros((bsz, max_t), dtype=torch.long)
+        alt2_ids = torch.zeros((bsz, max_t), dtype=torch.long)
+        spatial_feats = torch.zeros((bsz, max_t, feat_dim), dtype=torch.float32)
+        for i, (ids, lbls, a1, a2, sf) in enumerate(batch):
+            t = len(ids)
+            input_ids[i, :t] = torch.tensor(ids, dtype=torch.long)
+            attention_mask[i, :t] = 1
+            labels[i, :t] = torch.tensor(lbls, dtype=torch.long)
+            alt1_ids[i, :t] = torch.tensor(a1[:t], dtype=torch.long)
+            alt2_ids[i, :t] = torch.tensor(a2[:t], dtype=torch.long)
+            spatial_feats[i, :t] = torch.tensor(sf[:t], dtype=torch.float32)
+        return input_ids, attention_mask, labels, alt1_ids, alt2_ids, spatial_feats
 
     for i, (ids, lbls) in enumerate(batch):
         t = len(ids)
@@ -793,3 +851,75 @@ def build_deterministic_val_cases(
                 )
 
     return val_en_cases, val_ro_cases
+
+
+def build_deterministic_ro_v5_val_cases(
+    data: CorpusSplitData,
+    *,
+    val_seed: int = 202604,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build deterministic RO v5 validation cases: `(no_spatial_cases, touchscreen_spatial_cases)`."""
+    gold_only_guard = build_eval_leak_guard(gold_en=[], gold_ro=data.gold_ro)
+    rng_no_sp = random.Random(val_seed)
+    rng_sp = random.Random(val_seed + 17)
+    no_spatial: list[dict[str, Any]] = []
+    spatial: list[dict[str, Any]] = []
+
+    for row in data.val_ro_rows:
+        kana = str(row["kana"])
+        lck = str(row.get("left_ctx_kana") or "")
+        is_guard = bool(row.get("is_guard", False))
+
+        s_ns = generate_ro_sample(
+            kana=kana,
+            rng=rng_no_sp,
+            high_freq_kana_words=data.high_freq_kana,
+            ja_valid_words=data.ja_valid_words,
+            is_guard=is_guard,
+            leak_guard=gold_only_guard,
+            left_ctx_kana=lck,
+            enable_v5_spatial=True,
+            context_dropout_prob=0.35,
+            spatial_dropout_prob=1.0,
+        )
+        if s_ns:
+            first, final_tgt = s_ns[0], s_ns[-1].tgt
+            no_spatial.append(
+                {
+                    "mode": "ro",
+                    "category": first.category.replace("_pass", ""),
+                    "left_ctx": first.left_ctx,
+                    "src": first.src,
+                    "tgt": final_tgt,
+                    "kana": romaji_to_kana(final_tgt),
+                    "spatial_input": None,
+                }
+            )
+
+        s_sp = generate_ro_sample(
+            kana=kana,
+            rng=rng_sp,
+            high_freq_kana_words=data.high_freq_kana,
+            ja_valid_words=data.ja_valid_words,
+            is_guard=is_guard,
+            leak_guard=gold_only_guard,
+            left_ctx_kana=lck,
+            enable_v5_spatial=True,
+            context_dropout_prob=0.35,
+            spatial_dropout_prob=0.0,
+        )
+        if s_sp:
+            first, final_tgt = s_sp[0], s_sp[-1].tgt
+            sp_in = (first.alt1_ids, first.alt2_ids, first.spatial_feats) if first.spatial_feats is not None else None
+            spatial.append(
+                {
+                    "mode": "ro",
+                    "category": first.category.replace("_pass", ""),
+                    "left_ctx": first.left_ctx,
+                    "src": first.src,
+                    "tgt": final_tgt,
+                    "kana": romaji_to_kana(final_tgt),
+                    "spatial_input": sp_in,
+                }
+            )
+    return no_spatial, spatial

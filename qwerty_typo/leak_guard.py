@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from .romaji import romaji_to_kana
+from .romaji import kana_to_romaji, romaji_to_kana
+from .vocab import normalize_ro_left_context
 
 
 def _sha16(text: str) -> bytes:
@@ -92,6 +93,9 @@ class EvalLeakGuard:
         self._ro_eval_srcs: set[bytes] = set()
         self._ro_eval_tgts: set[bytes] = set()
         self._ro_eval_pairs: set[bytes] = set()
+        # Context-pair isolation for `ro_v3` Val: blocks `(left_ctx_kana, kana)` without banning everyday bare words.
+        self._ro_ctx_exact: set[bytes] = set()
+        self._ro_ctx_ro_exact: set[bytes] = set()
         self.summary = LeakAuditSummary()
 
     def register_en_eval_texts(self, texts: Iterable[str]) -> int:
@@ -170,6 +174,24 @@ class EvalLeakGuard:
             self._ro_exact.add(_sha16(norm))
             for ng in _ja_char_ngrams(norm, self.ja_ngram_n):
                 self._ro_ngrams.add(_sha16(ng))
+            added += 1
+        return added
+
+    def register_ro_eval_context_pairs(self, pairs: Iterable[tuple[str, str]]) -> int:
+        """Register `(left_ctx_kana, kana)` RO Val pairs without globally banning everyday bare words."""
+        added = 0
+        for left_ctx_kana, kana in pairs:
+            lck = (left_ctx_kana or "").strip()
+            k = (kana or "").strip()
+            if not k:
+                continue
+            if not lck:
+                added += self.register_ro_eval_kana([k])
+                continue
+            self._ro_ctx_exact.add(_sha16(f"{lck}\t{k}"))
+            ctx_ro = normalize_ro_left_context(kana_to_romaji(lck, profile="hepburn"))
+            if ctx_ro:
+                self._ro_ctx_ro_exact.add(_sha16(f"{ctx_ro}\t{k}"))
             added += 1
         return added
 
@@ -269,7 +291,17 @@ class EvalLeakGuard:
                 return True
         return False
 
-    def is_ro_sample_leaked(self, src: str, tgt: str) -> bool:
+    def is_ro_ctx_leaked(self, left_ctx_kana: str, kana: str) -> bool:
+        """Check bare/ngram external isolation plus exact `(left_ctx_kana, kana)` Val pair isolation."""
+        if self.is_ro_leaked(kana):
+            return True
+        lck = (left_ctx_kana or "").strip()
+        if lck and _sha16(f"{lck}\t{kana.strip()}") in self._ro_ctx_exact:
+            self.summary.blocked_ro_exact += 1
+            return True
+        return False
+
+    def is_ro_sample_leaked(self, src: str, tgt: str, left_ctx_ro: str = "") -> bool:
         """Strict INPUT-LEVEL + TARGET-LEVEL check on a dynamically generated RO sample `(src_romaji, tgt_romaji)`."""
         self.summary.checked_ro_samples += 1
         s = src.strip().lower()
@@ -292,6 +324,14 @@ class EvalLeakGuard:
         if tgt_kana and _sha16(tgt_kana) in self._ro_exact:
             self.summary.blocked_ro_samples += 1
             return True
+        # 3. Context-pair Val isolation (only when `left_ctx_ro` matches a registered Val `(ctx_ro, kana)` pair).
+        if left_ctx_ro and self._ro_ctx_ro_exact:
+            if src_kana and _sha16(f"{left_ctx_ro}\t{src_kana}") in self._ro_ctx_ro_exact:
+                self.summary.blocked_ro_samples += 1
+                return True
+            if tgt_kana and _sha16(f"{left_ctx_ro}\t{tgt_kana}") in self._ro_ctx_ro_exact:
+                self.summary.blocked_ro_samples += 1
+                return True
         return False
 
     def register_external_eval_in_memory(
@@ -349,13 +389,16 @@ def build_eval_leak_guard(
     external_en_texts: Iterable[str] = (),
     external_ro_kana: Iterable[str] = (),
     exclude_gold: bool = True,
+    ro_val_context_pairs: bool = False,
 ) -> EvalLeakGuard:
     """Single-source-of-truth leak guard builder.
 
     - `exclude_gold=True` (legacy `strict_gold` mode): blocks ALL 300 Gold EN + ALL 300 Gold RO + Val + External evals.
-    - `exclude_gold=False` (`v2` `external` policy): keeps everyday core vocabulary (`ありがとう`, `hello`, `because`,
+    - `exclude_gold=False` (`v2`/`v3` `external` policy): keeps everyday core vocabulary (`ありがとう`, `hello`, `because`,
       etc.) learnable in training while STRICTLY isolating ALL Val splits + ALL external/sealed test splits
       (JFLEG, `real_keystrokes/test_sealed`, `clean-v2 test_sealed`, `JWTDv2 test`).
+    - `ro_val_context_pairs=True` (`ro_v3`): isolates `val_ro` by `(left_ctx_kana, kana)` pair rather than
+      bare `kana` so everyday words appearing in `val_ro` remain learnable with other contexts!
     """
     guard = EvalLeakGuard()
     if exclude_gold:
@@ -367,7 +410,14 @@ def build_eval_leak_guard(
             for r in val_en_rows
         )
     if val_ro_rows:
-        guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows if "kana" in r)
+        if ro_val_context_pairs:
+            guard.register_ro_eval_context_pairs(
+                (str(r.get("left_ctx_kana") or ""), str(r["kana"]))
+                for r in val_ro_rows
+                if "kana" in r
+            )
+        else:
+            guard.register_ro_eval_kana(r["kana"] for r in val_ro_rows if "kana" in r)
     if external_en_texts or external_ro_kana:
         guard.register_external_eval_in_memory(en_texts=external_en_texts, ro_kana=external_ro_kana)
     for fp in external_en_files:

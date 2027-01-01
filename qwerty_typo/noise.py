@@ -17,7 +17,7 @@ import random
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Optional, Sequence
 
 from .resources import (
     UNAMBIGUOUS_CONTRACTION_DROPS,
@@ -25,13 +25,16 @@ from .resources import (
 )
 from .romaji import kana_to_romaji, romaji_to_kana, sample_romaji_profile
 from .vocab import (
+    CHAR_TO_ID,
     EDIT_TARGET_SET,
     KEEP_TAG,
     MAX_RO_INPUT_LEN,
+    MAX_RO_LEFT_CTX_CHARS,
     apply_qwerty_tags,
     classify_edit_type,
     compute_qwerty_edit_tags,
     decompose_to_passes,
+    normalize_ro_left_context,
 )
 
 if TYPE_CHECKING:
@@ -558,12 +561,19 @@ def _sample_neighbor_filtered(
     return cands[-1][0]
 
 
-def _inject_single_insertion(s: str, rng: random.Random, is_romaji: bool = False) -> Optional[str]:
+def _inject_single_insertion(
+    s: str,
+    rng: random.Random,
+    is_romaji: bool = False,
+    allow_vowel_bounce: bool = False,
+) -> Optional[str]:
     """Inject bounce double-tap or adjacent-key graze insertion.
 
     For Romaji (`is_romaji=True`):
-      - Strictly suppresses ALL doubled-vowel insertions (`aa/ii/uu/ee/oo`), preventing `$DELETE`
+      - By default suppresses ALL doubled-vowel insertions (`aa/ii/uu/ee/oo`), preventing `$DELETE`
         bias against legitimate Japanese long vowels (`byoukippoinaa`, `goukakushitaakashitoshite`).
+      - When `allow_vowel_bounce=True` (v5 spatial/multi-guard mode), callers must verify the
+        resulting kana is not in `ja_valid_words`.
       - Also suppresses bounce double-tap on `nkstpc` (prevents deleting legitimate sokuon / `nn`).
     """
     n = len(s)
@@ -582,9 +592,11 @@ def _inject_single_insertion(s: str, rng: random.Random, is_romaji: bool = False
             return s[:pos] + ins + s[pos:]
         return s[: pos + 1] + ins + s[pos + 1 :]
 
-    # Romaji-safe insertion: zero vowel bounce, zero sokuon/`n` bounce, zero accidental doubled vowel
+    # Romaji-safe insertion: zero sokuon/`n` bounce; vowel bounce only when explicitly allowed
     ins_pos = pos if rng.random() < 0.5 else pos + 1
     if ch in _VOWELS:
+        if allow_vowel_bounce:
+            return s[:pos] + ch + ch + s[pos + 1 :]
         ins = _sample_neighbor_filtered(ch, rng, exclude=_VOWELS)
         if not ins:
             return None
@@ -601,7 +613,7 @@ def _inject_single_insertion(s: str, rng: random.Random, is_romaji: bool = False
             return None
 
     # Final guard against accidental doubled vowel (`aa/ii/uu/ee/oo`)
-    if ins in _VOWELS:
+    if not allow_vowel_bounce and ins in _VOWELS:
         if (ins_pos > 0 and s[ins_pos - 1] == ins) or (ins_pos < n and s[ins_pos] == ins):
             return None
     return s[:ins_pos] + ins + s[ins_pos:]
@@ -667,6 +679,169 @@ class NoisySample:
     category: str
     left_ctx: str = ""
     mode: str = "en"  # "en" or "ro"
+    alt1_ids: Optional[list[int]] = None
+    alt2_ids: Optional[list[int]] = None
+    spatial_feats: Optional[list[tuple[float, float, float, float]]] = None
+
+
+# Constants matching Sumire Android `SpatialTouchEstimator.estimateQwerty2D` 1-to-1
+_QWERTY_SIGMA = 0.55
+_QWERTY_TWO_SIGMA_SQ = 2.0 * _QWERTY_SIGMA * _QWERTY_SIGMA
+_QWERTY_MAX_RADIUS = 1.65
+_QWERTY_CLEAN_CENTER_PROB = 0.88
+_QWERTY_MIN_ALT_PROB = 0.08
+
+
+def estimate_qwerty_2d(
+    tx: float,
+    ty: float,
+    committed_char: str,
+) -> tuple[float, int, float, int, float]:
+    """1-to-1 port of Sumire's `SpatialTouchEstimator.estimateQwerty2D` in key-width units.
+
+    Returns `(committed_prob, alt1_id, alt1_prob, alt2_id, alt2_prob)`.
+    IDs are `CHAR_TO_ID` indices (0 when clean center or no alternative >= 0.08).
+    """
+    committed_lower = committed_char.lower()
+    scores: dict[str, float] = {}
+    for ch, (kx, ky) in QWERTY_KEY_COORDS.items():
+        if ch == "-":
+            continue
+        dx = tx - kx
+        dy = ty - ky
+        dist = math.hypot(dx, dy)
+        if ch != committed_lower and dist > _QWERTY_MAX_RADIUS:
+            continue
+        w = math.exp(-(dx * dx + dy * dy) / _QWERTY_TWO_SIGMA_SQ)
+        prev = scores.get(ch)
+        if prev is None or w > prev:
+            scores[ch] = w
+
+    if committed_lower not in scores:
+        scores[committed_lower] = 1.0
+
+    top_entries = sorted(
+        scores.items(),
+        key=lambda kv: kv[1] + (1e-6 if kv[0] == committed_lower else 0.0),
+        reverse=True,
+    )[:4]
+    total = max(1e-9, sum(v for _, v in top_entries))
+    committed_prob = min(1.0, max(0.0, scores.get(committed_lower, total) / total))
+
+    alts = [
+        (ch, v / total)
+        for ch, v in top_entries
+        if ch != committed_lower and (v / total) >= _QWERTY_MIN_ALT_PROB
+    ]
+    alts.sort(key=lambda kv: -kv[1])
+    alts = alts[:2]
+
+    if committed_prob >= _QWERTY_CLEAN_CENTER_PROB and not alts:
+        return committed_prob, 0, 0.0, 0, 0.0
+    alt1_id = CHAR_TO_ID.get(alts[0][0], 0) if len(alts) >= 1 else 0
+    alt1_prob = float(alts[0][1]) if len(alts) >= 1 else 0.0
+    alt2_id = CHAR_TO_ID.get(alts[1][0], 0) if len(alts) >= 2 else 0
+    alt2_prob = float(alts[1][1]) if len(alts) >= 2 else 0.0
+    return committed_prob, alt1_id, alt1_prob, alt2_id, alt2_prob
+
+
+def _sample_biased_touch(
+    src_ch: str,
+    target_ch: str,
+    alpha: float,
+    rng: random.Random,
+    perp_sigma: float = 0.10,
+) -> tuple[float, int, float, int, float]:
+    cx, cy = QWERTY_KEY_COORDS[src_ch]
+    nx, ny = QWERTY_KEY_COORDS[target_ch]
+    dx = nx - cx
+    dy = ny - cy
+    dist = max(1e-6, math.hypot(dx, dy))
+    px = -dy / dist
+    py = dx / dist
+    jitter = rng.gauss(0.0, perp_sigma)
+    tx = cx + dx * alpha + px * jitter
+    ty = cy + dy * alpha + py * jitter
+    return estimate_qwerty_2d(tx, ty, src_ch)
+
+
+def simulate_ro_spatial_features(
+    src: str,
+    tags: Sequence[str],
+    rng: random.Random,
+    spatial_dropout_prob: float = 0.25,
+) -> tuple[list[int], list[int], list[tuple[float, float, float, float]]]:
+    """Simulate realistic Sumire 2D QWERTY touch features aligned to `src[0..len(src)-1]`.
+
+    Each feature tuple is `(has_spatial, uncertainty, alt1_prob, alt2_prob)` where
+    `uncertainty = 1.0 - committed_prob`.
+    """
+    n = len(src)
+    if n == 0 or (spatial_dropout_prob > 0.0 and rng.random() < spatial_dropout_prob):
+        return [0] * n, [0] * n, [(0.0, 0.0, 0.0, 0.0)] * n
+
+    alt1_ids: list[int] = []
+    alt2_ids: list[int] = []
+    feats: list[tuple[float, float, float, float]] = []
+    has_tags = len(tags) == n + 1
+
+    for i, ch in enumerate(src):
+        if ch not in QWERTY_KEY_COORDS or ch == "-":
+            alt1_ids.append(0)
+            alt2_ids.append(0)
+            feats.append((1.0, 0.0, 0.0, 0.0))
+            continue
+
+        tag = tags[i + 1] if has_tags else KEEP_TAG
+        sampled: Optional[tuple[float, int, float, int, float]] = None
+
+        if tag.startswith("$REPLACE_"):
+            tgt_ch = tag[9:]
+            if tgt_ch in QWERTY_KEY_COORDS and tgt_ch != "-" and tgt_ch != ch:
+                cx, cy = QWERTY_KEY_COORDS[ch]
+                nx, ny = QWERTY_KEY_COORDS[tgt_ch]
+                if math.hypot(nx - cx, ny - cy) <= _QWERTY_MAX_RADIUS and rng.random() < 0.85:
+                    sampled = _sample_biased_touch(ch, tgt_ch, rng.uniform(0.26, 0.49), rng, 0.10)
+        elif tag == "$DELETE":
+            neighbors: list[str] = []
+            for nb_idx in (i - 1, i + 1):
+                if 0 <= nb_idx < n:
+                    nb_ch = src[nb_idx]
+                    if nb_ch in QWERTY_KEY_COORDS and nb_ch != "-" and nb_ch != ch:
+                        cx, cy = QWERTY_KEY_COORDS[ch]
+                        nx, ny = QWERTY_KEY_COORDS[nb_ch]
+                        if math.hypot(nx - cx, ny - cy) <= _QWERTY_MAX_RADIUS:
+                            neighbors.append(nb_ch)
+            if neighbors and rng.random() < 0.75:
+                sampled = _sample_biased_touch(ch, rng.choice(neighbors), rng.uniform(0.26, 0.48), rng, 0.10)
+
+        if sampled is None:
+            cx, cy = QWERTY_KEY_COORDS[ch]
+            if rng.random() < 0.75:
+                ox = rng.gauss(0.0, 0.16)
+                oy = rng.gauss(0.0, 0.16)
+                rad = math.hypot(ox, oy)
+                if rad > 0.35:
+                    scale = 0.35 / rad
+                    ox *= scale
+                    oy *= scale
+            else:
+                # Realistic sloppy-but-correct near-border hard negative
+                ox = rng.gauss(0.0, 0.30)
+                oy = rng.gauss(0.0, 0.30)
+                rad = math.hypot(ox, oy)
+                if rad > 0.48:
+                    scale = 0.48 / rad
+                    ox *= scale
+                    oy *= scale
+            sampled = estimate_qwerty_2d(cx + ox, cy + oy, ch)
+
+        c_prob, a1_id, a1_p, a2_id, a2_p = sampled
+        alt1_ids.append(a1_id)
+        alt2_ids.append(a2_id)
+        feats.append((1.0, max(0.0, 1.0 - c_prob), a1_p, a2_p))
+
+    return alt1_ids, alt2_ids, feats
 
 
 def generate_en_sample(
@@ -857,12 +1032,20 @@ def generate_ro_sample(
     max_retries: int = 6,
     leak_guard: Optional["EvalLeakGuard"] = None,
     ja_valid_words: Optional[frozenset[str]] = None,
+    left_ctx_kana: str = "",
+    enable_v5_spatial: bool = False,
+    context_dropout_prob: float = 0.35,
+    spatial_dropout_prob: float = 0.25,
 ) -> list[NoisySample]:
     """Generate 1 (or 2 for decomposed multi-edit) guaranteed-valid Romaji training sample(s).
 
-    When `leak_guard` is provided, strictly enforces ZERO overlap with ALL 300 Gold RO cases
-    (including all 25 `clean_prefix` entries and all typo pairs) and all Val RO entries.
-    Always blocks natural valid-Japanese-phrase over-corrections (`watasihakau -> watasihakaku`).
+    When `enable_v5_spatial=False`, behavior is 100% identical to legacy KTV4 `ro_v2_15m`.
+    When `enable_v5_spatial=True` (`KTV5` spatial + left-context mode):
+      - Attaches Hepburn `left_ctx_ro` (with `context_dropout_prob`)
+      - Supports native trailing single-`n` (`suminasen -> sumimasen`, clean `nihon -> nihon`)
+      - Unlocks valid-kana adjacent-key `sub_2d` typos whenever spatial evidence or left context is active
+      - Allows safe vowel-bounce insertions on `len(kana) >= 5` when not in `ja_valid_words`
+      - Attaches simulated 2D QWERTY touch features `(alt1_ids, alt2_ids, spatial_feats)`
     """
     eff_ja_words = ja_valid_words if ja_valid_words is not None else load_ja_common_words()
     profile = sample_romaji_profile(rng)
@@ -873,43 +1056,96 @@ def generate_ro_sample(
     if any(ch not in EDIT_TARGET_SET for ch in clean_ro):
         return []
 
+    eff_ctx = ""
+    use_single_n_tail = False
+    has_spatial_this_sample = False
+    if enable_v5_spatial:
+        if left_ctx_kana and rng.random() >= context_dropout_prob:
+            eff_ctx = normalize_ro_left_context(
+                kana_to_romaji(left_ctx_kana, profile="hepburn"),
+                max_chars=MAX_RO_LEFT_CTX_CHARS,
+            )
+        if clean_ro.endswith("nn") and len(clean_ro) >= 4 and clean_ro[-3] in _VOWELS and rng.random() < 0.40:
+            clean_ro = clean_ro[:-1]
+            use_single_n_tail = True
+        has_spatial_this_sample = rng.random() >= spatial_dropout_prob
+
+    def _to_kana_cmp(s: str) -> str:
+        if use_single_n_tail and s.endswith("n") and not s.endswith("nn"):
+            return romaji_to_kana(s + "n")
+        return romaji_to_kana(s)
+
+    def _attach_spatial(
+        src_s: str,
+        tgt_s: str,
+        tags_s: list[str],
+        cat_s: str,
+        force_keep_spatial: bool = False,
+    ) -> NoisySample:
+        if not enable_v5_spatial:
+            return NoisySample(src_s, tgt_s, tags_s, cat_s, "", "ro")
+        drop_p = 0.0 if (has_spatial_this_sample or force_keep_spatial) else 1.0
+        a1, a2, sf = simulate_ro_spatial_features(src_s, tags_s, rng, spatial_dropout_prob=drop_p)
+        return NoisySample(
+            src=src_s,
+            tgt=tgt_s,
+            tags=tags_s,
+            category=cat_s,
+            left_ctx=eff_ctx,
+            mode="ro",
+            alt1_ids=a1,
+            alt2_ids=a2,
+            spatial_feats=sf,
+        )
+
     def _safe_ro_clean(cat: str) -> list[NoisySample]:
-        if leak_guard is not None and leak_guard.is_ro_sample_leaked(clean_ro, clean_ro):
+        if leak_guard is not None and leak_guard.is_ro_sample_leaked(clean_ro, clean_ro, left_ctx_ro=eff_ctx):
             return []
-        return [NoisySample(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), cat, "", "ro")]
+        return [_attach_spatial(clean_ro, clean_ro, [KEEP_TAG] * (len(clean_ro) + 1), cat)]
 
     if is_guard and rng.random() < 0.85:
         return _safe_ro_clean("clean_guard")
 
-    # v2 RO distribution: 35% Clean/Prefix protection (25% clean + 10% prefix)
-    # + 65% rebalanced noisy mix (sub_2d=28%, swap=15%, omit=32%, ins=13%, multi=12%).
+    # Legacy v2: 35% clean/prefix (25/10), 65% noisy (sub_2d=28, swap=15, omit=32, ins=13, multi=12).
+    # v5 spatial+context: 33% clean/prefix (23/10), 67% noisy (sub_2d=32, swap=15, omit=26, ins=17 w/ 25% vowel-bounce, multi=10).
+    clean_cut = 0.23 if enable_v5_spatial else 0.25
+    prefix_cut = 0.33 if enable_v5_spatial else 0.35
     r = rng.random()
-    if r < 0.25:
+    if r < clean_cut:
         return _safe_ro_clean("clean")
-    if r < 0.35:
+    if r < prefix_cut:
         # Clean Prefix (mid-typing protection, including unfinished consonant tails like `arigat`, `konn`)
         if len(clean_ro) >= 5:
             for _ in range(max_retries):
                 cut = rng.randint(3, len(clean_ro) - 1)
                 pref = clean_ro[:cut]
-                if leak_guard is not None and leak_guard.is_ro_sample_leaked(pref, pref):
+                if leak_guard is not None and leak_guard.is_ro_sample_leaked(pref, pref, left_ctx_ro=eff_ctx):
                     continue
-                return [NoisySample(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix", "", "ro")]
+                return [_attach_spatial(pref, pref, [KEEP_TAG] * (len(pref) + 1), "clean_prefix")]
         return _safe_ro_clean("clean")
+
+    sub_cut = 0.32 if enable_v5_spatial else 0.28
+    swap_cut = 0.47 if enable_v5_spatial else 0.43
+    omit_cut = 0.73 if enable_v5_spatial else 0.75
+    ins_cut = 0.90 if enable_v5_spatial else 0.88
+    vb_prob = 0.25 if enable_v5_spatial else 0.15
 
     for _ in range(max_retries):
         nr = rng.random()
-        if nr < 0.28:
+        used_vowel_bounce = False
+        if nr < sub_cut:
             noisy = _inject_single_substitution(clean_ro, rng)
             cat_hint = "sub_2d"
-        elif nr < 0.43:
+        elif nr < swap_cut:
             noisy = _inject_single_transposition(clean_ro, rng)
             cat_hint = "swap"
-        elif nr < 0.75:
+        elif nr < omit_cut:
             noisy = _inject_single_omission(clean_ro, rng, is_romaji=True, allow_trailing=False)
             cat_hint = "omit"
-        elif nr < 0.88:
-            noisy = _inject_single_insertion(clean_ro, rng, is_romaji=True)
+        elif nr < ins_cut:
+            allow_vb = enable_v5_spatial and len(kana) >= 5 and rng.random() < vb_prob
+            noisy = _inject_single_insertion(clean_ro, rng, is_romaji=True, allow_vowel_bounce=allow_vb)
+            used_vowel_bounce = allow_vb
             cat_hint = "ins"
         else:
             if len(clean_ro) >= 8:
@@ -924,18 +1160,31 @@ def generate_ro_sample(
 
         # Rule A (Equivalent-Romaji collision guard):
         # Never train `watasi -> watashi` or `konnichiwa -> konnnichiwa`!
-        noisy_kana = romaji_to_kana(noisy)
+        noisy_kana = _to_kana_cmp(noisy)
         if noisy_kana == kana:
             continue
 
+        # When trailing single-n was stripped, forbid edits that mutated the trailing 'n' itself
+        if use_single_n_tail and not noisy.endswith("n"):
+            continue
+
         # Rule B (Strict Natural-Japanese Over-Correction & Short-word / Particle-swap Guard):
-        if len(kana) <= 4 and noisy_kana in high_freq_kana_words:
+        unlock_valid_kana_sub = (
+            enable_v5_spatial
+            and cat_hint == "sub_2d"
+            and (has_spatial_this_sample or bool(eff_ctx))
+        )
+        if used_vowel_bounce and noisy_kana in eff_ja_words:
             continue
-        if is_ro_real_word_overcorrection(kana, noisy_kana, eff_ja_words):
-            continue
-        # Never train ambiguous trailing particle-only swaps (incl. `の`: `mayone-zuno -> mayone-zuni`, `terebiha -> terebiga`)
+        if not unlock_valid_kana_sub:
+            if len(kana) <= 4 and noisy_kana in high_freq_kana_words:
+                continue
+            if is_ro_real_word_overcorrection(kana, noisy_kana, eff_ja_words):
+                continue
+        # Never train ambiguous trailing particle-only swaps without left context
         if (
-            len(noisy_kana) == len(kana)
+            not eff_ctx
+            and len(noisy_kana) == len(kana)
             and len(kana) >= 2
             and noisy_kana[:-1] == kana[:-1]
             and noisy_kana[-1] in "はがをにでともへの"
@@ -965,25 +1214,25 @@ def generate_ro_sample(
         passes = decompose_to_passes(noisy, clean_ro, max_passes=2)
         if not passes:
             continue
-        if any(
-            is_ro_real_word_overcorrection(romaji_to_kana(step_tgt), romaji_to_kana(step_src), eff_ja_words)
+        if not unlock_valid_kana_sub and any(
+            is_ro_real_word_overcorrection(_to_kana_cmp(step_tgt), _to_kana_cmp(step_src), eff_ja_words)
             for step_src, step_tgt, _ in passes
         ):
             continue
         if leak_guard is not None and any(
-            leak_guard.is_ro_sample_leaked(step_src, step_tgt) for step_src, step_tgt, _ in passes
+            leak_guard.is_ro_sample_leaked(step_src, step_tgt, left_ctx_ro=eff_ctx) for step_src, step_tgt, _ in passes
         ):
             continue
+        force_sp = unlock_valid_kana_sub and has_spatial_this_sample
         out: list[NoisySample] = []
         for step_src, step_tgt, step_tags in passes:
             out.append(
-                NoisySample(
-                    src=step_src,
-                    tgt=step_tgt,
-                    tags=step_tags,
-                    category=cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
-                    left_ctx="",
-                    mode="ro",
+                _attach_spatial(
+                    step_src,
+                    step_tgt,
+                    step_tags,
+                    cat_hint if len(passes) == 1 else f"{cat_hint}_pass",
+                    force_keep_spatial=force_sp,
                 )
             )
         return out

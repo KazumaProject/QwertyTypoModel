@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from qwerty_typo.evaluator import (
+    attach_deterministic_ro_spatial,
     evaluate_cases_ktv4_int8,
     evaluate_cases_production_pytorch,
     evaluate_cases_pytorch,
@@ -46,7 +47,7 @@ from qwerty_typo.evaluator import (
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
 from qwerty_typo.model import KTV4Int8NumpyRunner, QwertyTypoV4Model, resolve_decoder_params
 from qwerty_typo.resources import load_en_clean_lexicon
-from qwerty_typo.vocab import BOS_EN_TOKEN, CHAR_TO_ID, MAX_SEQ_LEN_RO, VALID_TASKS
+from qwerty_typo.vocab import BOS_EN_TOKEN, CHAR_TO_ID, MAX_SEQ_LEN_RO, MAX_SEQ_LEN_RO_V5, VALID_TASKS
 
 
 def _load_model_from_pt(pt_path: Path, device: torch.device) -> tuple[QwertyTypoV4Model, dict[str, Any]]:
@@ -63,6 +64,8 @@ def _load_model_from_pt(pt_path: Path, device: torch.device) -> tuple[QwertyTypo
         dropout=0.0,
         pad_id=int(cfg["pad_id"]),
         task=str(cfg.get("task", "unified")),
+        spatial_feat_dim=int(cfg.get("spatial_feat_dim", 0)),
+        max_left_ctx_chars=int(cfg.get("max_left_ctx_chars", 0)),
     ).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
@@ -164,13 +167,16 @@ def main() -> None:
             assert ktv4_path is not None
             runner = KTV4Int8NumpyRunner(ktv4_path)
             if task == "auto":
-                if runner.bos_id == CHAR_TO_ID[BOS_EN_TOKEN]:
-                    task = "en"
-                elif runner.max_len == MAX_SEQ_LEN_RO:
+                if runner.spatial_feat_dim > 0 or runner.max_len in (MAX_SEQ_LEN_RO, MAX_SEQ_LEN_RO_V5):
                     task = "ro"
+                elif runner.bos_id == CHAR_TO_ID[BOS_EN_TOKEN]:
+                    task = "en"
                 else:
                     task = "unified"
-            backend = f"ktv4_int8:{ktv4_path.name} (task={task}, bos_id={runner.bos_id}, max_len={runner.max_len})"
+            backend = (
+                f"{runner.format}_int8:{ktv4_path.name} "
+                f"(task={task}, bos_id={runner.bos_id}, max_len={runner.max_len}, spatial_feat_dim={runner.spatial_feat_dim})"
+            )
 
         def _build_dp(mode: str, loaded: dict[str, Any] | None, override_tau: float) -> dict[str, float]:
             if override_tau > 0:
@@ -280,8 +286,16 @@ def main() -> None:
                 report["real_mobile_keylog_en"] = strip_error_examples(_eval(load_custom_eval_jsonl(args.en_real_keylog_jsonl, "en"), "en"))
 
         if need_ro:
+            is_ro_spatial = (
+                (model is not None and int(getattr(model, "spatial_feat_dim", 0)) > 0)
+                or (runner is not None and int(getattr(runner, "spatial_feat_dim", 0)) > 0)
+            )
             gold_ro = build_gold_ro_300()
             report["gold_ro_300"] = strip_error_examples(_eval(gold_ro, "ro"))
+            if is_ro_spatial:
+                report["gold_ro_300_spatial"] = strip_error_examples(
+                    _eval(attach_deterministic_ro_spatial(gold_ro, seed=202605), "ro")
+                )
             if model is not None and not args.no_production_decoder:
                 report["gold_ro_300_prod"] = strip_error_examples(
                     evaluate_cases_production_pytorch(
@@ -306,6 +320,10 @@ def main() -> None:
                 try:
                     c2_ro_cases = fetch_clean_v2_ro_phone_test_cases(token=hf_token)
                     report["clean_v2_ro_phone_sealed"] = strip_error_examples(_eval(c2_ro_cases, "ro"))
+                    if is_ro_spatial:
+                        report["clean_v2_ro_phone_sealed_spatial"] = strip_error_examples(
+                            _eval(attach_deterministic_ro_spatial(c2_ro_cases, seed=202607), "ro")
+                        )
                     if model is not None and not args.no_production_decoder:
                         report["clean_v2_ro_phone_sealed_prod"] = strip_error_examples(
                             evaluate_cases_production_pytorch(

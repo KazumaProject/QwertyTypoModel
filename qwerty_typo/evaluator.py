@@ -21,23 +21,32 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+import numpy as np
 import pyarrow.parquet as pq
 import torch
 
 from .model import (
     KTV4Int8NumpyRunner,
     QwertyTypoV4Model,
+    _build_spatial_batch_tensors,
     decode_qwerty_from_logits,
     predict_qwerty_batch,
     predict_qwerty_topk_batch,
     resolve_decoder_params,
     safe_encode_input,
 )
-from .noise import _inject_single_insertion, _inject_single_omission, _inject_single_substitution, _inject_single_transposition
+from .noise import (
+    _inject_single_insertion,
+    _inject_single_omission,
+    _inject_single_substitution,
+    _inject_single_transposition,
+    simulate_ro_spatial_features,
+)
 from .romaji import kana_to_romaji, romaji_to_kana
 from .runtime_decoder import decode_en_production, decode_ro_production
 from .vocab import (
     CHAR_TO_ID,
+    KEEP_TAG,
     MAX_RO_INPUT_LEN,
     PAD_TOKEN,
     VALID_TASKS,
@@ -218,6 +227,36 @@ def strip_error_examples(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in metrics.items() if k not in ("top_fp_examples", "top_fn_examples")}
 
 
+def _extract_spatial_inputs(cases: Sequence[dict[str, Any]]) -> Optional[list[Any]]:
+    raw = [c.get("spatial_input") for c in cases]
+    return raw if any(x is not None for x in raw) else None
+
+
+def attach_deterministic_ro_spatial(
+    cases: Sequence[dict[str, Any]],
+    *,
+    seed: int = 202605,
+) -> list[dict[str, Any]]:
+    """Attach deterministic realistic 2D QWERTY touch features to Romaji eval cases."""
+    import random
+
+    rng = random.Random(seed)
+    out: list[dict[str, Any]] = []
+    for rec in cases:
+        src = str(rec["src"])
+        tgt = str(rec["tgt"])
+        if src == tgt:
+            tags = [KEEP_TAG] * (len(src) + 1)
+        else:
+            passes = decompose_to_passes(src, tgt, max_passes=2)
+            tags = passes[0][2] if passes else [KEEP_TAG] * (len(src) + 1)
+        a1, a2, sf = simulate_ro_spatial_features(src, tags, rng, spatial_dropout_prob=0.0)
+        copied = dict(rec)
+        copied["spatial_input"] = (a1, a2, sf)
+        out.append(copied)
+    return out
+
+
 @torch.no_grad()
 def _collect_pass1_edit_logits(
     model: QwertyTypoV4Model,
@@ -227,15 +266,22 @@ def _collect_pass1_edit_logits(
     device: torch.device,
     batch_size: int = 256,
     use_bf16: bool = False,
+    spatial_inputs: Optional[Sequence[Any]] = None,
 ) -> list[tuple[str, Any]]:
     """Run one batched Pass-1 forward pass to cache `(clipped_src, edit_logits_fp32)` for fast Val sweeps."""
     model.eval()
     pad_id = CHAR_TO_ID[PAD_TOKEN]
+    feat_dim = int(getattr(model, "spatial_feat_dim", 0))
+    use_ro_v5 = mode == "ro" and feat_dim > 0
+    if spatial_inputs is None:
+        spatial_inputs = _extract_spatial_inputs(cases)
     cached: list[tuple[str, Any]] = []
     for start in range(0, len(cases), batch_size):
-        chunk = cases[start : start + batch_size]
+        end = min(len(cases), start + batch_size)
+        batch_idxs = list(range(start, end))
+        chunk = cases[start:end]
         encoded = [
-            safe_encode_input(mode, str(c.get("left_ctx") or ""), str(c["src"]), max_len=model.max_len)
+            safe_encode_input(mode, str(c.get("left_ctx") or ""), str(c["src"]), max_len=model.max_len, use_ro_v5=use_ro_v5)
             for c in chunk
         ]
         max_t = max(len(ids) for ids, _, _ in encoded)
@@ -246,11 +292,12 @@ def _collect_pass1_edit_logits(
             mask[row_i, : len(ids)] = 1
         inp = inp.to(device)
         mask = mask.to(device)
+        alt1_t, alt2_t, sf_t = _build_spatial_batch_tensors(encoded, spatial_inputs, batch_idxs, max_t, feat_dim, device)
         if use_bf16 and device.type in ("cuda", "mps"):
             with torch.amp.autocast(device.type, dtype=torch.bfloat16):
-                logits = model(inp, mask)
+                logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
         else:
-            logits = model(inp, mask)
+            logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
         logits_np = logits.float().cpu().numpy()
         for row_i, rec in enumerate(chunk):
             _, edit_off, clipped_src = encoded[row_i]
@@ -280,8 +327,9 @@ def sweep_decoder_params_on_val(
     """
     is_ro = mode == "ro"
     eff_min_clean = (0.992 if is_ro else 0.994) if min_clean_acc is None else float(min_clean_acc)
+    spatial_inputs = _extract_spatial_inputs(val_cases)
     cached = _collect_pass1_edit_logits(
-        model, val_cases, mode=mode, device=device, batch_size=batch_size, use_bf16=use_bf16
+        model, val_cases, mode=mode, device=device, batch_size=batch_size, use_bf16=use_bf16, spatial_inputs=spatial_inputs
     )
 
     grid: list[dict[str, float]] = []
@@ -378,6 +426,7 @@ def sweep_decoder_params_on_val(
             max_passes=2,
             batch_size=batch_size,
             use_bf16=use_bf16,
+            spatial_inputs=spatial_inputs,
         )
         m = compute_typo_metrics(val_cases, preds, is_romaji=is_ro, max_error_examples=0)
         label = (
@@ -443,6 +492,7 @@ def sweep_tau_on_val(
             max_passes=2,
             batch_size=batch_size,
             use_bf16=use_bf16,
+            spatial_inputs=spatial_inputs,
         )
         m = compute_typo_metrics(val_cases, preds, is_romaji=is_ro, max_error_examples=0)
         sweep[f"{tau:.2f}"] = strip_error_examples(m)
@@ -477,6 +527,7 @@ def evaluate_cases_pytorch(
     compute_top3: bool = True,
 ) -> dict[str, Any]:
     items = [(str(c.get("left_ctx") or ""), str(c["src"])) for c in cases]
+    spatial_inputs = _extract_spatial_inputs(cases)
     preds = predict_qwerty_batch(
         model,
         items,
@@ -490,6 +541,7 @@ def evaluate_cases_pytorch(
         max_passes=2,
         batch_size=batch_size,
         use_bf16=use_bf16,
+        spatial_inputs=spatial_inputs,
     )
     topk = (
         predict_qwerty_topk_batch(
@@ -505,6 +557,7 @@ def evaluate_cases_pytorch(
             max_k=3,
             batch_size=batch_size,
             use_bf16=use_bf16,
+            spatial_inputs=spatial_inputs,
         )
         if compute_top3
         else None
@@ -524,14 +577,31 @@ def evaluate_cases_ktv4_int8(
     two_axis_min_top1: float = 0.38,
     max_passes: int = 2,
 ) -> dict[str, Any]:
-    """Evaluate exported `KTV4` INT8 binary directly using the NumPy NEON-reference runner."""
+    """Evaluate exported `KTV4`/`KTV5` INT8 binary directly using the NumPy NEON-reference runner."""
+    feat_dim = int(getattr(runner, "spatial_feat_dim", 0))
+    use_ro_v5 = mode == "ro" and feat_dim > 0
     preds: list[str] = []
     for rec in cases:
         ctx = str(rec.get("left_ctx") or "")
         cur = str(rec["src"])
-        for _ in range(max_passes):
-            ids, edit_off, clipped = safe_encode_input(mode, ctx, cur, max_len=runner.max_len)
-            logits = runner.infer(ids)
+        sp_entry = rec.get("spatial_input")
+        for pass_idx in range(max_passes):
+            ids, edit_off, clipped = safe_encode_input(mode, ctx, cur, max_len=runner.max_len, use_ro_v5=use_ro_v5)
+            if use_ro_v5 and pass_idx == 0 and sp_entry is not None:
+                a1_raw, a2_raw, f_raw = sp_entry
+                seq_len = len(ids)
+                act_start = edit_off + 1
+                use_len = min(len(clipped), len(a1_raw), len(a2_raw), len(f_raw))
+                a1_full = [0] * seq_len
+                a2_full = [0] * seq_len
+                sf_full = np.zeros((seq_len, feat_dim), dtype=np.float32)
+                for k in range(use_len):
+                    a1_full[act_start + k] = int(a1_raw[k])
+                    a2_full[act_start + k] = int(a2_raw[k])
+                    sf_full[act_start + k] = f_raw[k]
+                logits = runner.infer(ids, alt1_ids=a1_full, alt2_ids=a2_full, spatial_feats=sf_full)
+            else:
+                logits = runner.infer(ids)
             edit_logits = logits[edit_off : edit_off + len(clipped) + 1]
             nxt = decode_qwerty_from_logits(
                 clipped,
@@ -570,6 +640,9 @@ def evaluate_cases_production_pytorch(
         raise ValueError("clean_en_vocab is required for EN production decoder evaluation")
     model.eval()
     pad_id = CHAR_TO_ID[PAD_TOKEN]
+    feat_dim = int(getattr(model, "spatial_feat_dim", 0))
+    use_ro_v5 = mode == "ro" and feat_dim > 0
+    spatial_inputs = _extract_spatial_inputs(cases)
     n = len(cases)
     auto_preds = [str(c["src"]) for c in cases]
     ctxs = [str(c.get("left_ctx") or "") for c in cases]
@@ -583,7 +656,10 @@ def evaluate_cases_production_pytorch(
         next_active: list[int] = []
         for start in range(0, len(active_indices), batch_size):
             batch_idxs = active_indices[start : start + batch_size]
-            encoded = [safe_encode_input(mode, ctxs[i], auto_preds[i], max_len=model.max_len) for i in batch_idxs]
+            encoded = [
+                safe_encode_input(mode, ctxs[i], auto_preds[i], max_len=model.max_len, use_ro_v5=use_ro_v5)
+                for i in batch_idxs
+            ]
             max_t = max(len(ids) for ids, _, _ in encoded)
             inp = torch.full((len(batch_idxs), max_t), pad_id, dtype=torch.long)
             mask = torch.zeros((len(batch_idxs), max_t), dtype=torch.long)
@@ -592,11 +668,13 @@ def evaluate_cases_production_pytorch(
                 mask[row_i, : len(ids)] = 1
             inp = inp.to(device)
             mask = mask.to(device)
+            eff_sp_list = spatial_inputs if (pass_idx == 0) else None
+            alt1_t, alt2_t, sf_t = _build_spatial_batch_tensors(encoded, eff_sp_list, batch_idxs, max_t, feat_dim, device)
             if use_bf16 and device.type in ("cuda", "mps"):
                 with torch.amp.autocast(device.type, dtype=torch.bfloat16):
-                    logits = model(inp, mask)
+                    logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
             else:
-                logits = model(inp, mask)
+                logits = model(inp, mask, alt1_ids=alt1_t, alt2_ids=alt2_t, spatial_feats=sf_t)
             logits_np = logits.float().cpu().numpy()
 
             for row_i, orig_idx in enumerate(batch_idxs):

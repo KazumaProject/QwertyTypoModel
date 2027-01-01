@@ -19,7 +19,8 @@ import json
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OUT_NB = REPO_ROOT / "notebooks" / "build_sumire_qwerty_corpus_colab.ipynb"
+NB_DIR = REPO_ROOT / "notebooks"
+OUT_NB = NB_DIR / "build_sumire_qwerty_corpus_colab.ipynb"
 
 
 def _md(lines: list[str]) -> dict:
@@ -42,22 +43,29 @@ def _code(src: str) -> dict:
     }
 
 
-def build_notebook() -> dict:
+def build_notebook(
+    *,
+    mode: str = "medium",
+    path_prefix: str = "v2_15m",
+    title: str = "# Sumire QWERTY English & Romaji Corpus Builder (HF-Native, Zero Local SSD)",
+    extra_bullet: str = "- **Workflow**: Default `MODE = 'medium'` (`v1_15m`: 10M EN + 5M RO = 33x Pilot, recommended for 2.3 MB models & single-session Colab builds). Switch to `MODE = 'full'` (`v1`: 30M EN + 15M RO = 100x Pilot) or `MODE = 'pilot'` (1% diagnostic) as needed.",
+    runtime_note: str = "- **Recommended Runtime**: Colab **CPU High-RAM** (approx. 0.3 CU/h, 8-12 vCPU, approx. 45-75 min for `medium`). GPU is NOT needed for corpus building.",
+) -> dict:
     cells = [
         _md(
             [
-                "# Sumire QWERTY English & Romaji Corpus Builder (HF-Native, Zero Local SSD)",
+                title,
                 "",
                 "- **Strict Permissive Licenses ONLY**: SCOWL-70 (US/GB/CA, no AU — HPND), FineWeb / FineWeb-2 `jpn_Jpan` (ODC-By 1.0), OpenAssistant `oasst2` / `llm-jp/oasst2-33k-ja` (Apache-2.0), SudachiDict core (Apache-2.0), Curated Guard (CC0-1.0).",
                 "- **Atomic QA-Before-Publish**: Builds into local `/tmp` (or isolated `_staging/` for `full`), runs **100% full-corpus 8-Gate QA** (including Gate 0 completeness, strict **input-level eval isolation** for ALL 300 Gold EN + ALL 300 Gold RO + Val, and **100% full-corpus dynamic noise/conflict auditing** on smoke & pilot), and publishes atomically to HF with `MANIFEST.json` SHA-256 checksums **ONLY if all 8 gates PASS**.",
                 "- **No Mixed Shards**: Refuses to mix into an existing prefix unless `OVERWRITE = True` (which atomically replaces obsolete files in one commit after QA passes).",
-                "- **Workflow**: Default `MODE = 'medium'` (`v1_15m`: 10M EN + 5M RO = 33x Pilot, recommended for 2.3 MB models & single-session Colab builds). Switch to `MODE = 'full'` (`v1`: 30M EN + 15M RO = 100x Pilot) or `MODE = 'pilot'` (1% diagnostic) as needed.",
-                "- **Recommended Runtime**: Colab **CPU High-RAM** (approx. 0.3 CU/h, 8-12 vCPU, approx. 45-75 min for `medium`). GPU is NOT needed for corpus building.",
+                extra_bullet,
+                runtime_note,
                 "- **Auto-shutdown**: Wrapped in `try / finally: google.colab.runtime.unassign()` to prevent CU waste.",
             ]
         ),
         _code(
-            """# Cell 1: Configuration & Fail-Fast Auth / Environment Verification
+            f"""# Cell 1: Configuration & Fail-Fast Auth / Environment Verification
 import os
 import sys
 
@@ -65,8 +73,8 @@ import sys
 GITHUB_REPO_URL = "https://github.com/KazumaProject/QwertyTypoModel.git"
 GITHUB_BRANCH = "main"
 HF_DATASET_REPO = "KazumaNaka/sumire-qwerty-typo-corpus-v1"
-MODE = "medium"         # "medium" (10M EN + 5M RO -> "v2_15m"), "full" (30M + 15M -> "v1"), or "pilot"
-PATH_PREFIX = "v2_15m"  # explicit v2 prefix (keeps v1_15m untouched)
+MODE = "{mode}"         # "medium", "full", "pilot", "ro_v3", or "ro_v3_smoke"
+PATH_PREFIX = "{path_prefix}"  # explicit prefix (keeps prior versions untouched)
 LEAK_POLICY = "external" # "external" keeps everyday core words learnable while isolating Val + external/sealed tests
 OVERWRITE = False       # set True to atomically replace existing prefix ONLY AFTER 8-Gate QA passes
 WORKERS = max(2, min(8, (os.cpu_count() or 4) - 1))
@@ -82,7 +90,7 @@ if not hf_token:
     except Exception as exc:
         raise RuntimeError(
             "HF_TOKEN not found! Add HF_TOKEN (write permission) to Colab Secrets "
-            f"(key icon on left sidebar). Details: {exc}"
+            f"(key icon on left sidebar). Details: {{exc}}"
         ) from exc
 if not hf_token:
     raise RuntimeError("HF_TOKEN is empty! Please set a valid write-scoped Hugging Face token.")
@@ -99,8 +107,8 @@ if not gh_token:
 if gh_token:
     os.environ["GITHUB_TOKEN"] = gh_token
 
-print(f"[CFG] MODE={MODE} OVERWRITE={OVERWRITE} HF_DATASET_REPO={HF_DATASET_REPO} WORKERS={WORKERS} CPUs={os.cpu_count()}")
-print(f"[CFG] Python={sys.version.split()[0]} AUTO_UNASSIGN={AUTO_UNASSIGN} GITHUB_TOKEN_SET={bool(gh_token)}")
+print(f"[CFG] MODE={{MODE}} OVERWRITE={{OVERWRITE}} HF_DATASET_REPO={{HF_DATASET_REPO}} WORKERS={{WORKERS}} CPUs={{os.cpu_count()}}")
+print(f"[CFG] Python={{sys.version.split()[0]}} AUTO_UNASSIGN={{AUTO_UNASSIGN}} GITHUB_TOKEN_SET={{bool(gh_token)}}")
 """
         ),
         _code(
@@ -234,7 +242,7 @@ try:
     run_streamed(build_cmd, cwd=str(work_dir))
 
     # 7. Full-shard (100%) remote stream-audit back from HF + MANIFEST SHA-256 verification
-    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v2_15m", "full": "v1"}.get(MODE, "v2_15m")
+    eff_prefix = PATH_PREFIX or {"smoke": "smoke", "pilot": "pilot", "medium": "v2_15m", "full": "v1", "ro_v3_smoke": "ro_v3_smoke", "ro_v3": "ro_v3_12m"}.get(MODE, "v2_15m")
     run_streamed(
         [
             sys.executable,
@@ -275,16 +283,29 @@ finally:
     }
 
 
-def main() -> None:
-    nb = build_notebook()
-    OUT_NB.parent.mkdir(parents=True, exist_ok=True)
-    OUT_NB.write_text(json.dumps(nb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    loaded = json.loads(OUT_NB.read_text(encoding="utf-8"))
+def _write_and_check(out_path: Path, nb: dict) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(nb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    loaded = json.loads(out_path.read_text(encoding="utf-8"))
     code_cells = [c for c in loaded["cells"] if c["cell_type"] == "code"]
     for idx, cell in enumerate(code_cells):
         ast.parse("".join(cell["source"]))
-        print(f"  [AST OK] Code cell {idx + 1}")
-    print(f"Wrote {OUT_NB} ({len(code_cells)} code cells verified)")
+        print(f"  [AST OK] {out_path.name} Code cell {idx + 1}")
+    print(f"Wrote {out_path} ({len(code_cells)} code cells verified)")
+
+
+def main() -> None:
+    _write_and_check(OUT_NB, build_notebook())
+    _write_and_check(
+        NB_DIR / "build_sumire_qwerty_ro_v3_corpus_colab.ipynb",
+        build_notebook(
+            mode="ro_v3",
+            path_prefix="ro_v3_12m",
+            title="# Sumire QWERTY Romaji v3 Corpus Builder (12M RO + `left_ctx_kana`, HF-Native)",
+            extra_bullet="- **Workflow**: `MODE = 'ro_v3'` (`ro_v3_12m`: **12M RO rows** with `left_ctx_kana`, boosted conversational Ja mix: 15% `oasst2-33k-ja` + 35% `magpie-sft-v1.0` + 50% FineWeb-2 `jpn_Jpan`, EN skipped).",
+            runtime_note="- **Recommended Runtime**: Colab **CPU High-RAM** (approx. 0.3 CU/h, 8-12 vCPU, approx. 50-80 min for `ro_v3`). GPU is NOT needed.",
+        ),
+    )
 
 
 if __name__ == "__main__":

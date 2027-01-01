@@ -59,6 +59,8 @@ TAG_SET: frozenset[str] = frozenset(TAG_VOCAB)
 MAX_SEQ_LEN = 96
 MAX_SEQ_LEN_EN = 56  # 1 (<BOS_EN>) + 16 (left_ctx) + 1 (<SEP>) + 32 (word) = 50 (+ 6 margin for 2-pass)
 MAX_SEQ_LEN_RO = 84  # 1 (<BOS_RO>) + 80 (romaji) = 81 (+ 3 margin for 2-pass)
+MAX_RO_LEFT_CTX_CHARS = 24
+MAX_SEQ_LEN_RO_V5 = 108  # 1 (<BOS_RO>) + 24 (left_ctx_ro) + 1 (<SEP>) + 80 (active_ro) + 2 margin
 MAX_EN_LEFT_CTX_CHARS = 16
 MAX_EN_LEFT_CTX_WORDS = 3
 MAX_EN_WORD_LEN = 32
@@ -174,6 +176,35 @@ def encode_ro_input(raw_romaji: str) -> tuple[list[int], int]:
     for ch in raw_romaji:
         ids.append(CHAR_TO_ID.get(ch, unk_id))
     return ids, 0
+
+
+_RE_RO_CTX_DISALLOWED = re.compile(r"[^a-z\-]+")
+
+
+def normalize_ro_left_context(
+    raw_ro: str,
+    max_chars: int = MAX_RO_LEFT_CTX_CHARS,
+) -> str:
+    """Normalize canonical Romaji left context: lowercase, `[a-z-]` only, tail-clipped to `max_chars`."""
+    if not raw_ro or max_chars <= 0:
+        return ""
+    s = _RE_RO_CTX_DISALLOWED.sub("", raw_ro.lower())
+    if len(s) > max_chars:
+        s = s[-max_chars:]
+    return s
+
+
+def encode_ro_v5_input(left_ctx_ro: str, raw_romaji: str) -> tuple[list[int], int]:
+    """Build `[<BOS_RO>, *left_ctx_ro, <SEP>, *raw_romaji]` and return `(input_ids, edit_offset)`."""
+    unk_id = CHAR_TO_ID[UNK_TOKEN]
+    ids = [CHAR_TO_ID[BOS_RO_TOKEN]]
+    for ch in left_ctx_ro:
+        ids.append(CHAR_TO_ID.get(ch, unk_id))
+    edit_offset = len(ids)
+    ids.append(CHAR_TO_ID[SEP_TOKEN])
+    for ch in raw_romaji:
+        ids.append(CHAR_TO_ID.get(ch, unk_id))
+    return ids, edit_offset
 
 
 def apply_qwerty_tags(src: str, tags: list[str]) -> str:

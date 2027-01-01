@@ -46,6 +46,8 @@ MODE_MIN_FLOORS: dict[str, dict[str, int]] = {
     "pilot": {"en_rows": 300_000, "ro_rows": 150_000, "val_en_rows": 5_000, "val_ro_rows": 5_000},
     "medium": {"en_rows": 10_000_000, "ro_rows": 5_000_000, "val_en_rows": 10_000, "val_ro_rows": 10_000},
     "full": {"en_rows": 30_000_000, "ro_rows": 15_000_000, "val_en_rows": 20_000, "val_ro_rows": 20_000},
+    "ro_v3_smoke": {"en_rows": 0, "ro_rows": 3_000, "val_en_rows": 0, "val_ro_rows": 500},
+    "ro_v3": {"en_rows": 0, "ro_rows": 12_000_000, "val_en_rows": 0, "val_ro_rows": 15_000},
 }
 
 
@@ -149,8 +151,8 @@ def main() -> None:
                 expected_en_min = max(args.min_en_rows, int(manifest_counts.get("en_rows", 0)), mode_floors["en_rows"])
                 expected_ro_min = max(args.min_ro_rows, int(manifest_counts.get("ro_rows", 0)), mode_floors["ro_rows"])
             else:
-                expected_en_min = max(args.min_en_rows, 1)
-                expected_ro_min = max(args.min_ro_rows, 1)
+                expected_en_min = max(args.min_en_rows, 1 if mode_floors["en_rows"] > 0 else 0)
+                expected_ro_min = max(args.min_ro_rows, 1 if mode_floors["ro_rows"] > 0 else 0)
             expected_val_en_min = max(args.min_val_en_rows, int(manifest_counts.get("val_en_rows", 0)), mode_floors["val_en_rows"])
             expected_val_ro_min = max(args.min_val_ro_rows, int(manifest_counts.get("val_ro_rows", 0)), mode_floors["val_ro_rows"])
         else:
@@ -219,6 +221,7 @@ def main() -> None:
             )
             print(f"[AUDIT] External eval isolation loaded: EN_texts={len(ext_en_texts):,}, RO_kana={len(ext_ro_kana):,}", flush=True)
 
+        ro_context_dedup = bool(manifest.get("ro_context_dedup", manifest_mode in ("ro_v3", "ro_v3_smoke")))
         report = run_qa_audit_on_iterables(
             en_rows_iter=_stream_hf_parquet_shards(
                 args.hf_repo, en_shards, prefix, tmp_dir, manifest_files, checksum_failures, verified_files,
@@ -239,6 +242,7 @@ def main() -> None:
             external_en_texts=ext_en_texts,
             external_ro_kana=ext_ro_kana,
             leak_policy=manifest_leak_policy,
+            ro_context_dedup=ro_context_dedup,
         )
 
         manifest_ok = (

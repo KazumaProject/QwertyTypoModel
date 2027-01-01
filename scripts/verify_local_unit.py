@@ -33,12 +33,15 @@ if str(REPO_ROOT) not in sys.path:
 from qwerty_typo.gold_benchmark import build_gold_en_300, build_gold_ro_300
 from qwerty_typo.leak_guard import EvalLeakGuard, build_eval_leak_guard
 from qwerty_typo.noise import (
+    QWERTY_KEY_COORDS,
     _inject_single_insertion,
     build_en_prefix_and_ambiguity_sets,
+    estimate_qwerty_2d,
     generate_en_sample,
     generate_ro_sample,
     is_en_real_word_overcorrection,
     is_ro_real_word_overcorrection,
+    simulate_ro_spatial_features,
 )
 from qwerty_typo.qa import HIRAGANA_AND_LONG, run_qa_audit_on_records
 from qwerty_typo.resources import (
@@ -50,15 +53,22 @@ from qwerty_typo.resources import (
 )
 from qwerty_typo.romaji import kana_to_romaji, romaji_to_kana
 from qwerty_typo.vocab import (
+    BOS_RO_TOKEN,
+    CHAR_TO_ID,
     CHAR_VOCAB,
     EDIT_TARGET_SET,
+    MAX_RO_LEFT_CTX_CHARS,
+    MAX_SEQ_LEN_RO_V5,
+    SEP_TOKEN,
     TAG_VOCAB,
     apply_qwerty_tags,
     decompose_to_passes,
     encode_en_input,
     encode_ro_input,
+    encode_ro_v5_input,
     is_valid_en_word,
     normalize_en_left_context,
+    normalize_ro_left_context,
 )
 
 
@@ -532,6 +542,97 @@ def main() -> None:
     import sys
     assert "torch" not in sys.modules, "verify_local_unit.py transitively imported torch!"
     print("[13] v2 checks (empirical touch priors, leak_policy=external, EN/RO production decoders, WeakRef, zero-torch): PASSED")
+
+    # [14] RO v5 (`KTV5`) left-context encoding, 2D spatial realism, context-pair Val isolation, & kanji guard
+    from qwerty_typo.resources import compute_ro_kana_cap
+
+    # (a) Zero non-hiragana (kanji typo) entries in JA_COLLOQUIAL_AND_LOANWORD_GUARDS
+    bad_guards = [(k, g) for k, g in JA_COLLOQUIAL_AND_LOANWORD_GUARDS if any(ch not in HIRAGANA_AND_LONG for ch in k)]
+    assert not bad_guards, f"Non-hiragana chars in JA_COLLOQUIAL_AND_LOANWORD_GUARDS: {bad_guards[:5]}"
+
+    # (b) RO Zipf cap scaling
+    c_sm = compute_ro_kana_cap(4, scale=3_000 / 12_000_000)
+    c_12 = compute_ro_kana_cap(4, scale=1.0)
+    c_long = compute_ro_kana_cap(20, scale=1.0)
+    assert c_sm[0] >= 2 and c_12[0] == 500 and c_12[1] == 80 and c_long[0] == 60
+
+    # (c) Context-pair Val isolation (`ro_val_context_pairs=True`) keeps everyday words learnable!
+    ctx_guard = build_eval_leak_guard(
+        gold_en=[],
+        gold_ro=[],
+        val_ro_rows=[{"left_ctx_kana": "きのうは", "kana": "ありがとう"}],
+        exclude_gold=False,
+        ro_val_context_pairs=True,
+    )
+    assert ctx_guard.is_ro_ctx_leaked("きのうは", "ありがとう"), "Exact Val (ctx, kana) MUST be blocked!"
+    assert ctx_guard.is_ro_sample_leaked("arigatou", "arigatou", left_ctx_ro="kinouha"), "Exact Val (ctx_ro, romaji) MUST be blocked!"
+    assert not ctx_guard.is_ro_ctx_leaked("きょうは", "ありがとう"), "Different ctx for everyday word MUST stay learnable!"
+    assert not ctx_guard.is_ro_ctx_leaked("", "ありがとう"), "Bare everyday word MUST stay learnable!"
+    assert not ctx_guard.is_ro_sample_leaked("arigatou", "arigatou", left_ctx_ro="kyouha")
+
+    # (d) Left-context & v5 encoding
+    norm_ctx = normalize_ro_left_context("Kyou-Ha_Ii_OtenkiDesuNe!_AshitaMoHaremasu")
+    assert len(norm_ctx) <= MAX_RO_LEFT_CTX_CHARS and norm_ctx.endswith("ashitamoharemasu"), f"Bad norm_ctx: {norm_ctx!r}"
+    v5_ids, v5_off = encode_ro_v5_input("kyouha", "arigatou")
+    assert v5_ids[0] == CHAR_TO_ID[BOS_RO_TOKEN]
+    assert v5_ids[v5_off] == CHAR_TO_ID[SEP_TOKEN]
+    assert v5_off == 1 + len("kyouha")
+    assert len(v5_ids) == v5_off + 1 + len("arigatou") <= MAX_SEQ_LEN_RO_V5
+
+    cx, cy = QWERTY_KEY_COORDS["o"]
+    cp_clean, a1_clean, p1_clean, a2_clean, p2_clean = estimate_qwerty_2d(cx, cy, "o")
+    # Matches Kotlin SpatialTouchEstimator.estimateQwerty2D (sigma=0.55 => center 'o' gets ~0.635 over i/p/l)
+    assert 0.58 <= cp_clean <= 0.72 and 0.0 <= p1_clean <= 0.16 and 0.0 <= p2_clean <= 0.16
+    px, py = QWERTY_KEY_COORDS["p"]
+    cp_b, a1_b, p1_b, _, _ = estimate_qwerty_2d(cx * 0.55 + px * 0.45, cy * 0.55 + py * 0.45, "o")
+    assert cp_b < cp_clean and 0.35 <= cp_b <= 0.70 and a1_b == CHAR_TO_ID["p"] and 0.25 <= p1_b <= 0.65
+
+    # (e) Realistic 2D spatial distribution on clean 'o' (ZERO fake 0.90..0.99 & includes sloppy hard negatives!)
+    fake_clean_o = 0
+    sloppy_hard_neg = 0
+    for _ in range(400):
+        _a1, _a2, sf_o = simulate_ro_spatial_features("ooo", ["$KEEP"] * 4, rng, spatial_dropout_prob=0.0)
+        for tup in sf_o:
+            if tup[1] < 0.10:  # committed_prob > 0.90 impossible for 'o' under sigma=0.55!
+                fake_clean_o += 1
+            if tup[2] >= 0.22:
+                sloppy_hard_neg += 1
+    assert fake_clean_o == 0, f"Detected {fake_clean_o} fake committed_prob>0.90 clean 'o' spatial samples!"
+    assert sloppy_hard_neg >= 20, f"Expected >=20 sloppy hard-negative 'o' taps, got {sloppy_hard_neg}"
+
+    a1_s, a2_s, sf_s = simulate_ro_spatial_features("arigatpu", ["$KEEP"] * 8 + ["$REPLACE_o"], rng, spatial_dropout_prob=0.0)
+    assert len(a1_s) == 8 and len(a2_s) == 8 and len(sf_s) == 8
+    assert all(sf_s[i][0] == 1.0 and 0.0 <= sf_s[i][1] <= 1.0 for i in range(8))
+
+    v5_sp_seen = 0
+    v5_ctx_seen = 0
+    v5_single_n_clean = 0
+    for i in range(1_000):
+        k = "にほん" if (i % 5 == 0) else ro_hammer_kanas[i % len(ro_hammer_kanas)]
+        res = generate_ro_sample(
+            k, rng, high_freq_kana, ja_valid_words=ja_words,
+            left_ctx_kana="きょうは", enable_v5_spatial=True,
+            context_dropout_prob=0.35, spatial_dropout_prob=0.25,
+        )
+        for sp in res:
+            assert apply_qwerty_tags(sp.src, sp.tags) == sp.tgt
+            assert sp.alt1_ids is not None and sp.alt2_ids is not None and sp.spatial_feats is not None
+            assert len(sp.alt1_ids) == len(sp.src) and len(sp.spatial_feats) == len(sp.src)
+            if sp.left_ctx:
+                v5_ctx_seen += 1
+            if any(f[0] > 0.0 for f in sp.spatial_feats):
+                v5_sp_seen += 1
+            if k == "にほん" and sp.src == "nihon" and sp.tgt == "nihon":
+                v5_single_n_clean += 1
+    assert v5_ctx_seen > 400 and v5_sp_seen > 500 and v5_single_n_clean > 10, (
+        f"v5 stats unexpected: ctx={v5_ctx_seen} sp={v5_sp_seen} single_n={v5_single_n_clean}"
+    )
+    assert "torch" not in sys.modules, "v5 unit checks transitively imported torch!"
+    print(
+        f"[14] RO v5 (KTV5) checks (0 kanji guards, ctx-pair Val guard, cap scale, "
+        f"0 fake clean 'o', sloppy_neg={sloppy_hard_neg}, ctx={v5_ctx_seen}, sp={v5_sp_seen}, "
+        f"single_n={v5_single_n_clean}, zero-torch): PASSED"
+    )
     print("\nALL LOCAL UNIT & INTEGRATION CHECKS PASSED.")
 
 
